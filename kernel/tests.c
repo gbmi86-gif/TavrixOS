@@ -19,6 +19,7 @@
 #include "drivers/driver.h"
 #include "user/uload.h"
 #include "user/syscall.h"
+#include "../fs/tfsd.h"
 #include "gdt/gdt.h"
 #include "memory/pmm.h"
 #include "memory/page.h"
@@ -479,6 +480,49 @@ static void test_forkexec(void) {
     test_report("forkexec: fork/waitpid across private address spaces", ok);
 }
 
+static void test_fdt(void) {
+    /* fddemo: parent opens shared.txt, forks; child appends through
+       the INHERITED fd copy, opens+closes its own child.txt and exits
+       42; the parent proves its fd survived the child's close/exit,
+       flushes and verifies child.txt content. Kernel side also checks
+       TFSD actually holds the child's file. */
+    uint64_t max_id = 0;
+    for (process_t *p = process_list(); p; p = p->next)
+        if (p->id > max_id)
+            max_id = p->id;
+    bool spawned = uload_spawn("fddemo");
+    process_t *parent = 0, *child = 0;
+    uint64_t dl = timer_ms() + 5000;
+    while (timer_ms() < dl) {
+        parent = 0;
+        child = 0;
+        for (process_t *p = process_list(); p; p = p->next) {
+            if (!p->user_as || strncmp(p->name, "fddemo", 6) != 0 ||
+                p->id <= max_id)
+                continue;
+            if (p->parent) {
+                if (!child)
+                    child = p;
+            } else if (!parent) {
+                parent = p;
+            }
+        }
+        if (parent && child && parent->exited)
+            break;
+        thread_sleep_ms(10);
+    }
+    bool ok = spawned && parent && child;
+    ok = ok && parent->exited && parent->exit_code == 0;
+    ok = ok && child->exited && child->exit_code == 42;
+    char fbuf[256];
+    uint32_t fn = 0;
+    ok = ok && tfsd_get("child.txt", fbuf, sizeof(fbuf), &fn);
+    ok = ok && fn >= 11 && strncmp(fbuf, "FROM-CHILD", 10) == 0;
+    ok = ok && tfsd_get("shared.txt", fbuf, sizeof(fbuf), &fn);
+    ok = ok && fn >= 12 && strncmp(fbuf, "FROM-PARENT", 11) == 0;
+    test_report("fdtable: per-process fds + fork inheritance", ok);
+}
+
 void tests_run_pre_sched(void) {
     t_pass = t_fail = t_skip = 0;
     kprintf("\n--- TavrixOS self tests (phase 1, boot context) ---\n");
@@ -698,6 +742,7 @@ void tests_finish(void) {
     test_userfs();
     test_usershell();
     test_forkexec();
+    test_fdt();
 
     kprintf("\n--- verdict: %d passed, %d failed ---\n", t_pass, t_fail);
     if (t_skip)

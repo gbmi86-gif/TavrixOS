@@ -350,3 +350,12 @@ page_map_into اول با اتصال root فرزند به اسلات اسکرچ 
 task-file قاطی شد → ata_read_sectors شکست → uload_start false →
 FAIL usermode و spawn های جاافتاده. فیکس دوبخشی: ata_io_lock دور
 read/write/flush + کش کردن آرشیو (img_loaded) — آرشیو تغییرنکردنی است.
+
+### BUG-021 — جدول fd سراسری بین فرایندها — 2026-11-30
+
+جدول فایل (ufile_t[16]) یک آرایه‌ی سراسری دروازه‌ی syscall بود: اسلات‌ها
+بین همه‌ی فرایندها رقابت می‌کردند (پر شدن توسط دیگران)، fork وراثت fd
+نداشت (فرزند از دسترسی محروم می‌شد چون owner_tid نمی‌خورد) و مسح
+اسلاتِ خالی قفل SMP هم نداشت. با رسیدن fork این باگ جدی شد. فیکس:
+جدول داخل process_t + process_dup_files (deep-copy بافرها) +
+process_close_files روی خروج؛ گارد owner_tid سر جایش ماند.

@@ -34,5 +34,5 @@
 
 بوت از USB-HDD یا CD؛ انتظار روی COM1 و VGA:
 - trace سریال: `1H r @ [2] [m] [q] [b] a u *+i.*+i.*[k] [P] A B C D E F L` سپس `K` و بنر.
-- روی VGA: `TavrixOS 0.9 (x86-64) modular kernel` و خطوط `[cpu] [gdt] [pmm] ...`.
+- روی VGA: `TavrixOS 0.10 (x86-64) modular kernel` و خطوط `[cpu] [gdt] [pmm] ...`.
 - اگر در یک trace متوقف شد، معنی حرف‌ها در DEBUGLOG (جدول trace) است؛ `A` یعنی A20 روی آن برد با هر دو روش باز نشد (برد خیلی قدیمی؟ گیت KBI را در setup فعال کنید) و باید برش زد به یک روش سومی مثل `int15h` فقط یا جدول پورت‌های OEM.
