@@ -1,0 +1,338 @@
+/* scheduler/scheduler.c - weighted fair-share (vruntime) scheduler, SMP.
+ *
+ * Design goal (per spec): NOT a FIFO queue. Every task owns a weight
+ * derived from its nice level and accumulates "virtual runtime"
+ * weighted by SCHED_BASE_WEIGHT/weight, so CPU time is distributed
+ * proportionally to weight (load sharing) instead of by arrival order.
+ * The run queue is kept sorted by vruntime; the head is always the
+ * most under-served task. One idle task per CPU (max nice) hlt()s.
+ *
+ * SMP model:
+ *  - one global run queue behind rq_lock (fairness = natural load sharing)
+ *  - per-CPU "current" (g_current), CPU index = position in the MADT list
+ *  - each core's LAPIC timer drives sched_tick for that core
+ *  - the outgoing task is marked THREAD_SWITCHING (invisible to pickers)
+ *    before the rq lock is dropped; whoever it displaced requeues it right
+ *    after switch_ctx, guaranteeing ksp is saved before the task is pickable
+ *  - switch_ctx returns on the INCOMING stack, so schedule() re-enables
+ *    interrupts there: every thread resumes with IF=1
+ */
+#include "scheduler.h"
+#include "../arch/x86-64/context.h"
+#include "time/timer.h"
+#include "cpu/cpu.h"
+#include "cpu/spinlock.h"
+#include "memory/heap.h"
+#include "smp/smp.h"
+#include "apic/apic.h"
+#include "time/timer.h"
+#include "kernel/string.h"
+#include "kernel/kernel.h"
+#include "kprintf.h"
+#include "../gdt/gdt.h"
+
+#define SCHED_CPU_MAX 16
+
+/* idle body: park the CPU until the next interrupt (the master tick's
+ * broadcast IPI at TIMER_FREQ_HZ wakes every parked core) */
+static void idle_body(void *arg) {
+    (void)arg;
+    for (;;) {
+        sti();
+        hlt();
+    }
+}
+
+static tcb_t    *rq_head;                    /* min-vruntime first */
+static spinlock_t rq_lock = SPINLOCK_INIT;
+static tcb_t    *g_current[SCHED_CPU_MAX];   /* per-CPU running task */
+static tcb_t    *g_last_out[SCHED_CPU_MAX];  /* task this core displaced */
+static tcb_t    *idle_tcb[SCHED_CPU_MAX];    /* one idle task per CPU   */
+static tcb_t    *main_tcb;                   /* boot context, at start  */
+static uint64_t  preempts, yields;
+
+static uint32_t cpu_idx(void) {
+    uint32_t c = smp_cpu_index();
+    return c < SCHED_CPU_MAX ? c : 0;
+}
+
+uint32_t sched_weight_of(int nice) {
+    if (nice < -5) nice = -5;
+    if (nice > 5)  nice = 5;
+    uint32_t w = SCHED_BASE_WEIGHT;
+    for (int i = 0; i < nice; i++)  w = w * 4 / 5;
+    for (int i = 0; i > nice; i--)  w = w * 5 / 4;
+    return w;
+}
+
+/* rq_insert/rq_pop_head REQUIRE rq_lock held */
+static void rq_insert(tcb_t *t) {
+    t->state = THREAD_READY;
+    tcb_t **pp = &rq_head;
+    tcb_t *prev = 0;
+    while (*pp && (*pp)->vruntime <= t->vruntime) {
+        prev = *pp;
+        pp = &(*pp)->rq_next;
+    }
+    t->rq_next = *pp;
+    t->rq_prev = prev;
+    if (*pp)
+        (*pp)->rq_prev = t;
+    *pp = t;
+}
+
+static tcb_t *rq_pop_head(void) {
+    tcb_t *t = rq_head;
+    if (t) {
+        rq_head = t->rq_next;
+        if (rq_head)
+            rq_head->rq_prev = 0;
+        t->rq_next = t->rq_prev = 0;
+    }
+    return t;
+}
+
+void sched_init(void) {
+    rq_head = 0;
+    uint32_t cpus = smp_cpu_count();
+    if (cpus > SCHED_CPU_MAX)
+        cpus = SCHED_CPU_MAX;
+    for (uint32_t c = 0; c < cpus; c++) {
+        idle_tcb[c] = thread_create("idle", idle_body, 0, 5);
+        if (!idle_tcb[c])
+            kernel_panic("sched_init: no idle thread");
+        rq_insert(idle_tcb[c]);
+    }
+}
+
+void sched_add(tcb_t *t) {
+    if (!t)
+        return;
+    bool kick = false;
+    uint64_t fl = spin_lock_irqsave(&rq_lock);
+    if (t->state != THREAD_CREATED && t->state != THREAD_SLEEPING &&
+        t->state != THREAD_SWITCHING) {
+        spin_unlock_irqrestore(&rq_lock, fl);
+        return;                    /* READY/RUNNING/DEAD: not insertable */
+    }
+    /* fresh tasks must not monopolize: seed at the served frontier */
+    if (rq_head && t->vruntime < rq_head->vruntime)
+        t->vruntime = rq_head->vruntime;
+    rq_insert(t);
+    /* wake another core: its idle task only yields the CPU on its next
+       tick otherwise; the IPI makes the pickup immediate */
+    if (smp_cpu_count() > 1 && t->nice != 5)
+        kick = true;
+    spin_unlock_irqrestore(&rq_lock, fl);
+    if (kick)
+        smp_ipi_broadcast_others();
+}
+
+void sched_wake(tcb_t *t) {
+    if (t && t->state == THREAD_SLEEPING)
+        sched_add(t);
+}
+
+tcb_t *sched_current(void) { return g_current[cpu_idx()]; }
+
+static void charge(tcb_t *t, uint64_t delta_ticks) {
+    if (!t || !delta_ticks)
+        return;
+    t->cpu_time += delta_ticks;
+    /* ceiling division: a heavier-than-base weight would otherwise round
+     * to zero and its thread would never yield the CPU again */
+    t->vruntime += (delta_ticks * SCHED_BASE_WEIGHT + t->weight - 1) / t->weight;
+}
+
+/* pick the most under-served task and switch to it. Never returns on
+ * the current stack until this task is scheduled again.
+ *
+ * Lock discipline: rq_lock is HELD ACROSS switch_ctx. Every resume path
+ * (schedule()'s tail, schedule_dead()'s tail, fresh threads inside the
+ * trampoline) must call sched_finish_switch() to release the inherited
+ * lock and requeue the task this core displaced - its ksp is guaranteed
+ * saved by then, so it becomes pickable safely. */
+static void schedule(void) {
+    uint32_t cpu = cpu_idx();
+    uint64_t fl = spin_lock_irqsave(&rq_lock);
+    tcb_t *next = 0;
+    tcb_t *pinned = 0, *pin_tail = 0;
+    tcb_t *cand;
+    while ((cand = rq_pop_head()) != 0) {
+        if (cand->cpu_pin >= 0 && (uint32_t)cand->cpu_pin != cpu) {
+            /* pinned to another core (ring-3 tasks ride the BSP: the AP
+               trampoline GDT carries no TSS yet) - stash and keep looking */
+            if (pin_tail)
+                pin_tail->rq_next = cand;
+            else
+                pinned = cand;
+            pin_tail = cand;
+            continue;
+        }
+        next = cand;
+        break;
+    }
+    for (cand = pinned; cand; cand = cand->rq_next)
+        rq_insert(cand);               /* back into the queue, still READY */
+    if (!next) {
+        /* legitimate under SMP: every idle task is running on its own CPU
+           and nothing is ready (the tick's preempt check can race into
+           this). Keep the current task instead of panicking. */
+        spin_unlock_irqrestore(&rq_lock, fl);
+        return;
+    }
+    tcb_t *prev = g_current[cpu];
+    if (next == prev) {
+        spin_unlock_irqrestore(&rq_lock, fl);
+        return;                     /* alone: keep running */
+    }
+    if (prev && prev->state == THREAD_RUNNING)
+        prev->state = THREAD_SWITCHING;    /* invisible until adopted */
+    g_current[cpu] = next;
+    g_last_out[cpu] = prev;
+    next->state = THREAD_RUNNING;
+    switch_ctx(prev ? &prev->ksp : 0, next->ksp);   /* rq_lock held */
+
+    sched_finish_switch();          /* on THIS task's next resume */
+}
+
+/* every switch_ctx resume lands here once: release the inherited rq_lock
+ * and requeue the displaced task (per-cpu g_last_out) */
+void sched_finish_switch(void) {
+    uint32_t cpu = cpu_idx();
+    tcb_t *lo = g_last_out[cpu];
+    g_last_out[cpu] = 0;
+    if (lo && lo->state == THREAD_SWITCHING)
+        rq_insert(lo);              /* rq_lock still held (inherited) */
+    spin_unlock(&rq_lock);
+    /* arm TSS.rsp0 for THIS task: a ring-3 interrupt must land on its
+       own kernel stack or two user tasks would corrupt each other */
+    {
+        tcb_t *cur = g_current[cpu];
+        if (cur && cur->stack)
+            gdt_set_kernel_stack((uint64_t)(uintptr_t)cur->stack +
+                                 cur->stack_size);
+    }
+    sti();                          /* threads always resume with IF=1 */
+}
+
+void sched_tick(void) {
+    tcb_t *cur = g_current[cpu_idx()];
+    if (!cur)
+        return;
+    charge(cur, 1);
+
+    /* wake expired sleepers (single owner scan, N is tiny) */
+    for (tcb_t *t = g_thread_list; t; t = t->sl_next)
+        if (t->state == THREAD_SLEEPING && timer_ms() >= t->wake_at)
+            sched_wake(t);
+
+    uint64_t fl = spin_lock_irqsave(&rq_lock);
+    tcb_t *head = rq_head;
+    spin_unlock_irqrestore(&rq_lock, fl);
+    if (head && head->vruntime < cur->vruntime) {
+        __atomic_fetch_add(&preempts, 1, __ATOMIC_RELAXED);
+        schedule();
+    }
+}
+
+void sched_yield(void) {
+    if (g_current[cpu_idx()] && rq_head) {
+        __atomic_fetch_add(&yields, 1, __ATOMIC_RELAXED);
+        schedule();
+    }
+}
+
+/* a secondary core joins the fairness queue here (called via the smp hook);
+ * the AP's park stack is abandoned - it has no TCB and is never resumed */
+void sched_ap_enter(void) {
+    uint32_t cpu = cpu_idx();
+    g_current[cpu] = 0;
+    g_last_out[cpu] = 0;
+    kprintf("[sched] cpu %u joined the scheduler\n", cpu);
+    schedule();
+}
+
+static volatile uint32_t ipi_per_cpu[SCHED_CPU_MAX];   /* diagnostic */
+
+uint32_t sched_ipi_count(uint32_t cpu) {
+    return cpu < SCHED_CPU_MAX
+        ? __atomic_load_n(&ipi_per_cpu[cpu], __ATOMIC_RELAXED) : 0;
+}
+
+/* the broadcast tick from the master core: run THIS core's scheduler tick */
+void sched_ipi_handler(isr_frame_t *f) {
+    (void)f;
+    uint32_t c = cpu_idx();
+    if (c < SCHED_CPU_MAX)
+        __atomic_fetch_add(&ipi_per_cpu[c], 1u, __ATOMIC_RELAXED);
+    apic_eoi();
+    sched_tick();
+}
+
+/* park the boot context as the "main" task and enter the loop */
+void sched_start(void) {
+    main_tcb = thread_create("main", 0, 0, 0);
+    if (!main_tcb)
+        kernel_panic("sched_start: no main tcb");
+    kfree(main_tcb->stack);
+    main_tcb->stack = 0;            /* uses the boot stack            */
+    main_tcb->stack_size = 0;
+    g_current[0] = main_tcb;
+    main_tcb->state = THREAD_RUNNING;
+    schedule();                     /* first dispatch; main returns here
+                                       whenever fairness picks it again */
+}
+
+/* special exit: do NOT re-queue the caller */
+static void schedule_dead(void) {
+    uint32_t cpu = cpu_idx();
+    uint64_t fl = spin_lock_irqsave(&rq_lock);   /* cli is the point; the
+                                                    incoming releases */
+    (void)fl;
+    tcb_t *next = rq_pop_head();
+    if (!next)
+        kernel_panic("scheduler: empty run queue at exit");
+    tcb_t *prev = g_current[cpu];
+    g_current[cpu] = next;
+    g_last_out[cpu] = 0;            /* dead task: nothing to adopt */
+    next->state = THREAD_RUNNING;
+    prev->state = THREAD_DEAD;      /* never requeued, never resumed */
+    switch_ctx(&prev->ksp, next->ksp);   /* rq_lock held */
+    sched_finish_switch();          /* never reached (this task is DEAD) */
+    for (;;)
+        ;
+}
+
+void sched_die(void) { schedule_dead(); }
+
+uint64_t sched_total_weight(void) {
+    uint64_t w = 0;
+    uint64_t fl = spin_lock_irqsave(&rq_lock);
+    for (tcb_t *t = g_thread_list; t; t = t->sl_next)
+        if (t->state == THREAD_READY || t->state == THREAD_RUNNING)
+            w += t->weight;
+    spin_unlock_irqrestore(&rq_lock, fl);
+    return w;
+}
+
+uint64_t sched_runnable(void) {
+    uint64_t n = 0;
+    uint64_t fl = spin_lock_irqsave(&rq_lock);
+    for (tcb_t *t = g_thread_list; t; t = t->sl_next)
+        if (t->state == THREAD_READY || t->state == THREAD_RUNNING)
+            n++;
+    spin_unlock_irqrestore(&rq_lock, fl);
+    return n;
+}
+
+void sched_stats(uint64_t *out_preempts, uint64_t *out_yields) {
+    if (out_preempts)
+        *out_preempts = __atomic_load_n(&preempts, __ATOMIC_RELAXED);
+    if (out_yields)
+        *out_yields = __atomic_load_n(&yields, __ATOMIC_RELAXED);
+}
+
+/* the idle body never runs as a function; idle is a normal task whose
+ * fn != 0 and whose body hlt()s */
+tcb_t *sched_idle(void) { return idle_tcb[cpu_idx()]; }

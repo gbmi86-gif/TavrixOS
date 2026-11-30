@@ -1,0 +1,38 @@
+/* user/syscall.h - the int 0x80 syscall gate (shared userland ABI).
+ * Numbers are mirrored by hand in user/hello.c / user/fsdemo.c (userland
+ * has no kernel headers). Kernel side exposes the dispatch registration
+ * and the result accessors used by the self tests.
+ */
+#ifndef TAVRIX_USER_SYSCALL_H
+#define TAVRIX_USER_SYSCALL_H
+
+#include <stdint.h>
+
+/* syscall numbers (rax at int 0x80) */
+#define SYS_WRITE   1   /* rdi=fd rsi=buf rdx=len -> rax=written          */
+                        /*   fd 1 = console; fd >= 3 = open write file    */
+#define SYS_EXIT    2   /* rdi=code, never returns                        */
+#define SYS_UPTIME  3   /* -> rax = uptime ms                             */
+#define SYS_OPEN    4   /* rdi=path(NUL) rsi=mode(0 read,1 write/create)  */
+                        /*   -> rax = fd or -1                            */
+#define SYS_READ    5   /* rdi=fd rsi=buf rdx=len -> rax=n, 0 eof, -1 err */
+#define SYS_CLOSE   6   /* rdi=fd (flushes write mode to TFSD) -> 0/-1    */
+
+/* stdin plumbing (see syscall.c): the kernel terminal hands the
+ * keyboard over ("sh" command), keys flow here, SYS_READ(0) serves
+ * whole lines to the ring-3 shell */
+void     syscall_stdin_push(char ch);   /* one key, printable or \n    */
+void     syscall_stdin_user_mode_set(int on);
+int      syscall_stdin_user_mode(void);
+int      syscall_stdin_waiter(void);    /* a thread is blocked on read */
+
+/* kernel side */
+void     syscall_init(void);            /* register the 0x80 gate       */
+long     syscall_exit_code(void);       /* last SYS_EXIT code (-1 none) */
+int      syscall_exit_seen(void);
+long     syscall_exit_code_of(const char *name); /* per process name    */
+int      syscall_exit_seen_of(const char *name);
+uint64_t syscall_last_user_cs(void);    /* saved cs of the last syscall */
+uint64_t syscall_last_uptime(void);     /* result of the last SYS_UPTIME*/
+
+#endif /* TAVRIX_USER_SYSCALL_H */

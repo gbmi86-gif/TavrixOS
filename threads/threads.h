@@ -1,0 +1,60 @@
+/* threads/threads.h - kernel threads (TCBs) for the fair-share scheduler */
+#ifndef TAVRIX_THREADS_H
+#define TAVRIX_THREADS_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include "memory/slab.h"
+
+#define THREAD_NAME_MAX 24
+#define THREAD_STACK_SIZE (16 * 1024)
+
+typedef enum {
+    THREAD_CREATED,      /* built but not enqueued yet   */
+    THREAD_READY,        /* in the run queue             */
+    THREAD_RUNNING,      /* currently on the CPU         */
+    THREAD_SWITCHING,    /* mid switch_ctx: ksp not yet saved, unpickable */
+    THREAD_SLEEPING,     /* waiting on a timer           */
+    THREAD_DEAD
+} thread_state_t;
+
+typedef struct tcb {
+    uint64_t          ksp;               /* kernel stack pointer (switch_ctx) */
+    uint64_t          id;
+    char              name[THREAD_NAME_MAX];
+    thread_state_t    state;
+    int32_t           nice;              /* -5..+5 -> weight 1024/1.25^n */
+    uint32_t          weight;
+    uint64_t          vruntime;          /* ns-equivalent service time   */
+    uint64_t          cpu_time;          /* raw ticks served             */
+    void            (*fn)(void *);
+    void             *arg;
+    uint8_t          *stack;             /* heap allocated               */
+    size_t            stack_size;
+    uint64_t          wake_at;           /* sleep deadline (ms)          */
+    struct process   *owner;             /* owning process (may be null) */
+    uint64_t          mailbox;           /* pmitc mailbox handle         */
+    struct tcb       *rq_next;           /* scheduler run-queue links    */
+    struct tcb       *rq_prev;
+    struct tcb       *sl_next;           /* global thread list           */
+    int8_t            cpu_pin;           /* -1 any core; 0 = BSP only    */
+} tcb_t;
+
+extern slab_cache_t g_tcb_cache;
+extern struct tcb *g_thread_list;    /* all threads ever created */
+
+void    threads_init(void);
+tcb_t  *thread_create(const char *name, void (*fn)(void *), void *arg, int nice);
+tcb_t  *thread_create_user(const char *name, uint64_t entry_va,
+                           uint64_t ustack_top, int nice); /* CPL-3 task */
+void    thread_launch(tcb_t *t);     /* enqueue into the scheduler      */
+void    thread_sleep_ms(uint32_t ms);/* must be called in-thread        */
+void    thread_exit(void) __attribute__((noreturn));
+void    thread_entry_trampoline_c(void); /* called from context.asm     */
+tcb_t  *thread_by_id(uint64_t id);
+uint64_t thread_count(void);
+void    thread_dump(void);               /* table via kprintf          */
+
+const char *thread_state_name(thread_state_t s);
+
+#endif /* TAVRIX_THREADS_H */

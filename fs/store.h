@@ -1,0 +1,37 @@
+/* fs/store.h - unified file store: TFSD on disk, ramfs fallback */
+#ifndef TAVRIX_FS_STORE_H
+#define TAVRIX_FS_STORE_H
+
+#include <stdint.h>
+#include <stdbool.h>
+
+#define STORE_PATH_MAX 256             /* 255-char paths + NUL           */
+
+typedef struct {
+    char     name[STORE_PATH_MAX];
+    uint32_t size;
+    bool     is_dir;
+} store_ent_t;
+
+/* mount TFSD on the disk (fresh-format+seed when needed) or fall back
+ * to the in-memory ramfs; never fails - worst case is volatile store */
+void store_init(void);
+
+const char *store_backend(void);       /* "tfsd (disk)" | "ramfs"        */
+bool        store_disk(void);          /* true = persistent backend      */
+
+/* paths are slash-separated from the store root: "docs/readme.txt" */
+bool        store_put(const char *path, const void *data, uint32_t len);
+bool        store_get(const char *path, void *buf, uint32_t buflen,
+                      uint32_t *len_out);
+bool        store_size(const char *path, uint32_t *len_out);
+bool        store_stat(const char *path, uint32_t *size, bool *is_dir);
+bool        store_delete(const char *path);
+bool        store_mkdir(const char *path);
+bool        store_rmdir(const char *path);
+unsigned    store_count(void);         /* entries in the root            */
+bool        store_list(const char *path, store_ent_t *out, unsigned max,
+                       unsigned *n_out);
+uint32_t    store_used_bytes(void);
+
+#endif /* TAVRIX_FS_STORE_H */

@@ -1,0 +1,154 @@
+# تاریخچه‌ی نسخه‌ها — TavrixOS
+
+نسخه‌گذاری: major.minor — minor با هر مایل‌ستون عملکردی که به کرنل اضافه
+می‌شود بالا می‌رود. متن کامل معماری در `docs/ARCHITECTURE.fa.md` و سابقه‌ی
+باگ‌ها در `docs/BUGS.fa.md`.
+
+## 0.2 — 2026-11-29
+
+- **ramfs درون‌حافظه‌ای** (`fs/ramfs.c`): دایرکتوری مسطح با بلوک‌های نام‌دار
+  روی heap کرنل؛ put (create/overwrite با krealloc)، get (پوینتر مستقیم)،
+  delete و لیست slot-مرتب؛ سقف ۱۶ slot / 64KiB محتوا.
+- **seed بوت**: سه فایل متنی از kernel.c — `readme.txt`، `demo.txt` و
+  `sysinfo` تولیدشده‌ی زنده؛ لاگ `[fs] ramfs: 3 files seeded, 471 B of 64 KiB cap`.
+- **فرمان‌های جدید شل**: `ls` / `cat <file>` / `write <file> <text>` /
+  `rm <file>` + خطوط help.
+- **تست ۱۸**: `ramfs create/read/write/delete` — overwrite، اعتبارسنجی نام،
+  byte cap و پرکردن کامل slots؛ verdict به `18 passed` رسید.
+- **BUG-004** (کست ناسازگار struct در `ramfs_at`) در همین نسخه کشف و بسته شد.
+- هارنس تست شل از QMP: `scripts/qmp_shell_test.py` (تایپ کلیدبه‌کلید؛ یافته‌ی
+  سرریز صف ۸۰۴۲ در burst تزریق، در BUGS.fa.md).
+- نسخه به یک ثابت مرکزی `TAVRIX_VERSION` در `kernel/kernel.h` منتقل شد —
+  بنر بوت، اسپلش، تایتل‌بار و status bar همه از همان expand می‌کنند.
+
+## 0.1 — 2026-11 (اولین نسخه‌ی کامل)
+
+- زنجیره‌ی بوت دوردی stage1/stage2 (HDD + El Torito CD) تا long mode،
+  مستقل از بوت‌لودر؛ VBE 800×600 از stage2.
+- pmm / vmm / heap / slab؛ GDT (سگمنت‌های یوزر + TSS) / IDT / PIC.
+- مهاجرت تیک به LAPIC/IO-APIC با کالیبراسیون؛ SMP با INIT/SIPI از MADT.
+- scheduler fair-share (vruntime/weight) + threads/process/session/group.
+- pmitc IPC (pack/ack/track) + uuid v4؛ crypto: sha256/512، hmac، ed25519،
+  crc32.
+- PS/2 کیبورد + ماوس با مکان‌نمای گرافیکی، درگ پنجره و پاپ‌آپ.
+- دسکتاپ + شل + ۱۷ تست خودکار دو فازی (`ALL TESTS PASSED`).
+
+## 0.3 — 2026-11-29
+
+- **درایور ATA PIO** (`fs/ata.c`): اولین بلوک‌دستگاه واقعی کرنل — primary
+  master، LBA28، polling خالص؛ هر فرمان ۱ سکتور با حلقه‌ی paced word.
+- **TavrixFS ماندگار روی دیسک** (`fs/diskfs.c`): ناحیه‌ی LBA 0x11000 تا انتهای
+  تصویر ≈ ۳۰MB؛ چیدمان slot-based `[sb][dir][64 slot ثابت]` — بدون bitmap روی
+  دیسک؛ همه‌ی IO از بافر bounce استاتیک + readback verify.
+- **لایه‌ی store** (`fs/store.c`): یک API برای شل و تست‌ها؛ بک‌اند disk با
+  fallback به ramfs؛ seed هوشمند (فقط روی فرمت اولیه) و sysinfo زنده هر بوت.
+- **شل روی store**: ls/cat/write/rm حالا روی فایل‌های ماندگار کار می‌کنند؛
+  فایل‌ها بین بوت‌ها می‌مانند — دیگر نیازی به حذف دستی نیست.
+- **تست ۱۹**: `diskfs persistence on ATA image` (put → remount → get، skip روی
+  ماشین بدون دیسک) — verdict: **19 passed**.
+- **تأیید واقعی persistence**: `scripts/qmp_disk_test.py` — write →
+  system_reset → بوت دوم → فایل سر جایش (4 file(s) در لاگ).
+- نسخه‌ی 0.2→0.3؛ سه باگ در مسیر این مایل‌ستون کشف و بسته شد (BUG-005/006/007).
+
+## 0.4 — 2026-11-29
+
+- **TFSD** — بازطراحی کامل فایل‌سیستم دیسک با امضای اختصاصی **«1HrL»**:
+  - **سوپربلاک** با CRC32 و نسخه‌ی آینه‌ای (بلاک 0 + 1).
+  - **بلاک 4KiB** (هم‌تراز LBA) به‌جای سکتورهای خام.
+  - **جدول inode** (256 × 128B) با 12 مستقیم + 1 غیرمستقیم (~4MB/فایل)
+    و چکسام به‌ازای هر اینود.
+  - **دایرکتوری‌ها به‌صورت فایل dirent** با NAME_MAX 255 و **مسیر تا
+    255 کاراکتر**؛ شل: `ls [path]`، `mkdir`، `rmdir`.
+  - **چکسام چندلایه**: سوبلاک/اینود/هدر ژورنال + CRC محتوا در get().
+  - **ژورنالینگ redo (WAL)** با رکورد commit و replay در mount.
+  - تخصیص با بیت‌مپ «مشتق از inode ها» — بدون بیت‌مپ روی دیسک.
+- TavrixFS نسخه‌ی slot-based (0.3) بازنشسته شد؛ تصاویر با فرمت قدیمی در
+  اولین بوت 0.4 به‌صورت خودکار به TFSD فرمت می‌شوند (فایل‌های قبلی از
+  دست می‌روند — تغییر فرمت).
+- تست ۱۹ → «tfsd durability on ATA image»: مسیر تو در تو، نام/مسیر طولی
+  (100/200 کاراکتر)، رد مسیر 300، **replay ژورنال بعد از شبیه‌سازی
+  crash**، قرنطینه اینود فسادی + حذف dirent یتیم.
+- تأیید QMP: write → system_reset → بوت دوم → `keep` ماندگار (5 entries).
+- سه باگ در مسیر این مایل‌ستون کشف و بسته شد (BUG-008/009/010).
+
+## 0.5 — 2026-11-29
+
+- **پوشه‌ی drivers/** — فریم‌ورک کامل درایور:
+  - مدیر درایور + لودر (`drvman.c`)، مدیر دستگاه (`devmgr.c`)،
+    شمارنده‌ی PCI با اسکن multi-function (`pci.c`)، **لایه بلوک**
+    (`blkdev.c`)، درخت سخت‌افزار (`devtree.c`).
+  - درایورها: ata (بلوکی)، serial، monitor (display)، **net/e1000**
+    (شناسایی PCI + نگاشت MMIO + خواندن MAC و وضعیت لینک)، sata/ahci و
+    usb (پروب صادقانه؛ در ماشین پیش‌فرض غایب).
+  - فرمان جدید شل: `drivers` (رندر از مسیر ui_term_print).
+  - `ksprintf/kvsprintf` به kprintf اضافه شد (رندر خطی برای درخت).
+- تست ۲۰: «drivers: pci scan + devtree + block passthrough» — عبور
+  داده از لایه بلوک == مسیر خام ATA + شمارش‌های رجیستری/PCI.
+- `scripts/net_demo.py`: بوت با `-nic user,model=e1000`، تایپ
+  `drivers`، اسکرین‌شات — تأیید MAC 52:54:00:12:34:56 و link up.
+- سه هشدار بیلد WSL (با -Werror) رفع شد: بازنویسی بافر ۳۰۰/۲۵۶ در تست
+  ۱۹، ternary همیشه-true در tfsd_list، تابع بی‌استفاده در store.c — و
+  `-Werror` به هر دو سیستم بیلد اضافه شد (بلافاصله یک discard-qualifiers
+  واقعی هم گرفت).
+
+## 0.6 — 2026-11-29
+
+- **Ring 3 + syscall** (اولین userland واقعی):
+  - دروازه‌ی int 0x80 با DPL=3 (استاب isr128 + attr 0xEE).
+  - TSS.rsp0 پ-تسک در sched_finish_switch؛ GDT از قبل سگمنت‌های
+    user (0x18/0x20) داشت.
+  - thread_create_user: فریم iret ریگ3 + user_iret_trampoline
+    (finish_switch قبل از iretq — وگرنه rq_lock قفل می‌ماند).
+  - user/uload.c: لود باینری فلت از بایت 48MiB ایمیج با صفحات USER.
+  - user/hello.c: اولین برنامه‌ی کاربر — write/uptime/exit(0).
+  - تسک‌های ring3 به CPU0 پین می‌شوند (AP ها TSS ندارند).
+  - فیکس U/S جداول میانیِ بوت‌ساخته (BUG-012).
+- تست ۲۱: «usermode: ring-3 hello via int 0x80» — شواهد CPL3 در
+  فریمِ ذخیره‌شده + کد خروج 0.
+- ایمیج: سرآیند TVRU در بایت 48MiB (verify_layout چک می‌کند)؛
+  CMake: تگرف tavrix_user + وابستگی images.
+
+## 0.7 — 2026-11-30
+
+- **userland فایل‌محور** (ادامه‌ی Ring 3):
+  - SYS_OPEN/SYS_READ/SYS_CLOSE (اعداد 4/5/6) و SYS_WRITE با fd:
+    fd=1 کنسول، fd≥3 فایل.
+  - fd table با مالکیت tid؛ حالت خواندن = کل فایل در open + cursor؛
+    حالت نوشتن = append و flush با tfsd_put در close.
+  - رجیستری خروج پ-نام (syscall_exit_code_of / exit_seen_of) برای
+    اثبات در تست‌ها — race «آخرین خروجی» بین hello و fsdemo حذف شد.
+  - آرشیو کاربر TVRA v2 در بایت 48MiB: سرآیند + دایرکتوری
+    (name/size/entry VA/offset) + payload ها؛ دو برنامه: hello و
+    fsdemo، هر کدام اسلات VA و پشته‌ی user خودشان.
+  - user/user.ld.tmpl با @BASE@ — بیلد (bash و CMake) پ-برنامه
+    اسکریپت لینکر می‌سازد.
+  - فیکس‌ها: BUG-013 (sizeof ساختار دایرکتوری 40 به‌جای 36 →
+    packed)، تست 21 (race)، tfsd_stat با NULL out ها false
+    برمی‌گرداند (تست با مقدار واقعی صدا زده شد).
+  - تست ۲۲: «userfs: ring-3 open/read/write/close over TFSD» —
+    fsdemo.txt بعد از reboot روی دیسد می‌ماند.
+- qmp_disk_test: انتظار پایداری حالا نسبی است (boot2 > boot1) چون
+  خط store قبل از تست‌ها چاپ می‌شود.
+
+## 0.8 — 2026-11-30
+
+- **شل ring-3** (برنامه‌ی سوم آرشیو):
+  - stdin خط‌محور: syscall_stdin_push از ترمینال کرنل، SYS_READ(0)
+    بلاک‌شونده داخل gate (thread_sleep_ms در همان پشته‌ی کرنلی)،
+    echo ترمینالی، backspace.
+  - فرمان `sh` در ترمینال کرنل: تحویل کیبورد به ring 3 با
+    uload_spawn("sh")؛ خروج شل کیبورد را خودکار پس می‌دهد.
+  - دستورهای sh: help/echo/write/cat/uptime/probe — همه با
+    syscall فایل از CPL 3.
+  - تست ۲۳: تزریق خط probe از سمت کرنل → خروج 77 → پس‌گرفتن
+    کیبورد. روی ۴ هسته هم پاس شد.
+- **فیکس‌ها**:
+  - BUG-014: PHDRS با ALIGN(0x1000) سکشن .bss (NOBITS — در باینری
+    تخت نیست) را به صفحه‌ی دوم می‌برد؛ uload از روی اندازه‌ی باینری
+    صفحه می‌شمارد → .bss نگاشت‌نشده → #PF. حالا PHDRS بدون شکاف صفحه.
+  - BUG-015: race SMP در تحویل stdin — volatile کافی نبود؛
+    spinlock اتمیک با ACQUIRE/RELEASE.
+  - هشدار RWX لینکر برای برنامه‌های کاربر حذف شد (PHDRS text RX /
+    data RW). هشدار مشابه برای خود tavrix.elf باقی است: کرنل با
+    باینری تختِ تک-سگمنت لود می‌شود و شکاف سگمنت مستلزم لودر
+    multi-segment در stage2 است (سند شده، دردسر کم-ریسک فعلا).

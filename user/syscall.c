@@ -1,0 +1,312 @@
+/* user/syscall.c - int 0x80 dispatcher: the ring 3 -> kernel boundary.
+ *
+ * The IDT gate for vector 0x80 is built with DPL=3, so only a CPL-3
+ * entry works without #GP. Arguments arrive in rdi/rsi/rdx (SysV-ish,
+ * mirrored by the userland stubs), results go back in rax. SYS_EXIT
+ * kills the calling thread through the normal scheduler death path -
+ * the interrupted user frame is simply never resumed.
+ *
+ * File layer: TFSD exposes whole-file put/get, so an fd wraps a 4 KiB
+ * kernel buffer - read mode loads the file at SYS_OPEN and serves
+ * cursor reads, write mode appends and flushes with tfsd_put at
+ * SYS_CLOSE. fds are owned by the opening thread; another process
+ * gets -1.
+ */
+#include "syscall.h"
+#include "../idt/idt.h"
+#include "../gdt/gdt.h"
+#include "../io/io.h"
+#include "../scheduler/scheduler.h"
+#include "../time/timer.h"
+#include "../fs/tfsd.h"
+#include "../memory/heap.h"
+#include "../kernel/kprintf.h"
+#include "../kernel/string.h"
+
+static volatile long     g_exit_code   = -1;
+static volatile int      g_exit_seen;
+static volatile uint64_t g_last_user_cs;
+static volatile uint64_t g_last_uptime;
+
+/* exit registry: last exit code per process name (self-test evidence) */
+#define EXIT_REG_MAX 16
+static struct {
+    char name[THREAD_NAME_MAX];
+    long code;
+    int  seen;
+} g_exits[EXIT_REG_MAX];
+static int g_exit_count;
+
+/* stdin: the ring-3 shell gets whole lines. The kernel terminal
+ * routes keys here only while user mode is on (kernel "sh" command,
+ * turned off again when the shell exits). SYS_READ(0) blocks by
+ * sleeping in the gate - safe: the gate runs on the caller's kernel
+ * stack, the same context that thread_sleep_ms assumes. */
+#define STDIN_MAX 128
+static char     g_sin[STDIN_MAX];      /* partial line being typed     */
+static uint32_t g_sin_len;
+static char     g_line[STDIN_MAX];     /* completed, unconsumed line   */
+static uint32_t g_line_len;
+static volatile int g_line_ready;
+static volatile int g_stdin_waiting;
+static volatile int g_stdin_user_mode;
+
+/* producer/consumer handoff must be atomic on SMP: on 1 CPU the
+ * volatile flags alone were enough, but a second core could observe
+ * g_line_ready==1 while g_line/g_line_len were still stale and read
+ * a truncated line. All users run in thread context (never inside an
+ * IRQ), so a tiny test-and-set spinlock is safe here. */
+static volatile unsigned char g_sin_lk;
+
+static void stdin_lock(void) {
+    while (__atomic_test_and_set(&g_sin_lk, __ATOMIC_ACQUIRE))
+        ;
+}
+
+static void stdin_unlock(void) {
+    __atomic_clear(&g_sin_lk, __ATOMIC_RELEASE);
+}
+
+void syscall_stdin_push(char ch) {
+    if (ch == '\n' || ch == '\r') {
+        console_write("\n", 1);       /* echo the enter               */
+        stdin_lock();
+        memcpy(g_line, g_sin, g_sin_len);
+        g_line_len   = g_sin_len;
+        g_sin_len    = 0;
+        g_line_ready = 1;
+        stdin_unlock();
+        return;
+    }
+    if (ch == '\b') {
+        stdin_lock();
+        if (g_sin_len)
+            g_sin_len--;
+        stdin_unlock();
+        console_write("\b", 1);
+        return;
+    }
+    if (ch < 32 || ch > 126)
+        return;
+    if (g_sin_len + 1 < STDIN_MAX) {
+        stdin_lock();
+        g_sin[g_sin_len++] = ch;
+        stdin_unlock();
+        console_write(&ch, 1);         /* terminal-style echo          */
+    }
+}
+
+void syscall_stdin_user_mode_set(int on) { g_stdin_user_mode = on; }
+int  syscall_stdin_user_mode(void)    { return g_stdin_user_mode; }
+int  syscall_stdin_waiter(void)       { return g_stdin_waiting; }
+
+/* userland fd table: fd = slot index + 3 (0/1/2 reserved) */
+#define UFILE_MAX 16
+#define UFILE_CAP 4096
+typedef struct {
+    int      inuse;
+    uint64_t owner_tid;
+    char     path[TFS_PATH_MAX];
+    int      mode;              /* 0 read, 1 write/create           */
+    char    *data;              /* kernel-side whole-file buffer    */
+    uint32_t size, pos;
+} ufile_t;
+static ufile_t g_files[UFILE_MAX];
+
+/* single-address-space userland lives in its own VA window */
+#define USER_VA_LO 0x0000000010000000ull
+#define USER_VA_HI 0x0000000012000000ull
+
+static bool user_mem_ok(uint64_t ptr, uint64_t len) {
+    return ptr >= USER_VA_LO && len <= USER_VA_HI - ptr;
+}
+
+/* copy a printable NUL-terminated path out of user memory, bounded */
+static bool copy_user_str(char *dst, uint64_t uptr, uint32_t max) {
+    if (!user_mem_ok(uptr, 1))
+        return false;
+    for (uint32_t i = 0; i < max; i++) {
+        char c = *(const char *)(uintptr_t)(uptr + i);
+        dst[i] = c;
+        if (!c)
+            return i > 0;                  /* empty paths rejected */
+        if (c < 32 || c > 126)
+            return false;                  /* printable ASCII only */
+    }
+    return false;                          /* ran past the bound */
+}
+
+static void record_exit(const char *name, long code) {
+    for (int i = 0; i < g_exit_count; i++) {
+        if (strncmp(g_exits[i].name, name, THREAD_NAME_MAX) == 0) {
+            g_exits[i].code = code;
+            g_exits[i].seen = 1;
+            return;
+        }
+    }
+    if (g_exit_count < EXIT_REG_MAX) {
+        strncpy(g_exits[g_exit_count].name, name, THREAD_NAME_MAX - 1);
+        g_exits[g_exit_count].code = code;
+        g_exits[g_exit_count].seen = 1;
+        g_exit_count++;
+    }
+}
+
+static void syscall_handler(isr_frame_t *f) {
+    if ((f->cs & 3) == 3)
+        g_last_user_cs = f->cs;          /* CPL-3 evidence for the tests */
+    tcb_t *cur = sched_current();
+    uint64_t tid = cur ? cur->id : 0;
+
+    switch (f->rax) {
+    case SYS_WRITE: {
+        long r = -1;
+        if (f->rdi == 1) {               /* console */
+            uint64_t len = f->rdx > 4096 ? 4096 : f->rdx;
+            if (len && user_mem_ok(f->rsi, len)) {
+                console_write((const char *)(uintptr_t)f->rsi, len);
+                r = (long)len;
+            }
+        } else {                         /* file append (fd >= 3) */
+            int i = (int)f->rdi - 3;
+            ufile_t *u = &g_files[i];
+            if (i >= 0 && i < UFILE_MAX && u->inuse && u->owner_tid == tid &&
+                u->mode == 1 && f->rdx > 0 && f->rdx <= UFILE_CAP &&
+                u->size + f->rdx <= UFILE_CAP && user_mem_ok(f->rsi, f->rdx)) {
+                memcpy(u->data + u->size, (const void *)(uintptr_t)f->rsi,
+                       f->rdx);
+                u->size += (uint32_t)f->rdx;
+                u->pos = u->size;
+                r = (long)f->rdx;
+            }
+        }
+        f->rax = (uint64_t)r;
+        break;
+    }
+    case SYS_EXIT:
+        g_exit_code = (long)f->rdi;
+        g_exit_seen = 1;
+        if (cur)
+            record_exit(cur->name, (long)f->rdi);
+        kprintf("[user] %s exited with code %u\n",
+                cur ? cur->name : "?", (unsigned)f->rdi);
+        if (cur && strncmp(cur->name, "sh", THREAD_NAME_MAX) == 0 &&
+            g_stdin_user_mode) {
+            g_stdin_user_mode = 0;     /* keyboard back to the kernel  */
+            kprintf("[user] keyboard handed back to the kernel terminal\n");
+        }
+        sched_die();                     /* never returns */
+        for (;;)                         /* unreachable */
+            ;
+    case SYS_UPTIME:
+        g_last_uptime = timer_ms();
+        f->rax = g_last_uptime;
+        break;
+    case SYS_OPEN: {
+        char path[TFS_PATH_MAX];
+        long fd = -1;
+        if (copy_user_str(path, f->rdi, TFS_PATH_MAX - 1) &&
+            (f->rsi == 0 || f->rsi == 1)) {
+            for (int i = 0; i < UFILE_MAX && fd < 0; i++) {
+                ufile_t *u = &g_files[i];
+                if (u->inuse)
+                    continue;
+                u->data = kmalloc(UFILE_CAP);
+                if (!u->data)
+                    break;
+                memset(u->path, 0, sizeof(u->path));
+                strncpy(u->path, path, strlen(path));
+                u->mode  = (int)f->rsi;
+                u->size  = 0;
+                u->pos   = 0;
+                u->owner_tid = tid;
+                if (u->mode == 0) {      /* read: load the file now */
+                    uint32_t n = 0;
+                    if (!tfsd_get(u->path, u->data, UFILE_CAP, &n)) {
+                        kfree(u->data);
+                        u->data = 0;
+                        break;           /* fd stays -1: not found */
+                    }
+                    u->size = n;
+                }
+                u->inuse = 1;
+                fd = i + 3;
+            }
+        }
+        f->rax = (uint64_t)fd;
+        break;
+    }
+    case SYS_READ: {
+        long r = -1;
+        if (f->rdi == 0) {             /* stdin: block for a line      */
+            g_stdin_waiting = 1;
+            while (!g_line_ready)
+                thread_sleep_ms(10);   /* yields in-gate; resumes here */
+            stdin_lock();
+            uint64_t n = g_line_len > f->rdx ? f->rdx : g_line_len;
+            if (user_mem_ok(f->rsi, n))
+                memcpy((void *)(uintptr_t)f->rsi, g_line, n);
+            g_line_ready = 0;
+            stdin_unlock();
+            g_stdin_waiting = 0;
+            f->rax = n;
+            break;
+        }
+        int i = (int)f->rdi - 3;
+        ufile_t *u = &g_files[i];
+        if (i >= 0 && i < UFILE_MAX && u->inuse && u->owner_tid == tid &&
+            u->mode == 0 && user_mem_ok(f->rsi, f->rdx)) {
+            uint64_t n = u->size - u->pos;
+            if (n > f->rdx)
+                n = f->rdx;
+            memcpy((void *)(uintptr_t)f->rsi, u->data + u->pos, n);
+            u->pos += (uint32_t)n;
+            r = (long)n;
+        }
+        f->rax = (uint64_t)r;
+        break;
+    }
+    case SYS_CLOSE: {
+        long r = -1;
+        int i = (int)f->rdi - 3;
+        ufile_t *u = &g_files[i];
+        if (i >= 0 && i < UFILE_MAX && u->inuse && u->owner_tid == tid) {
+            r = 0;
+            if (u->mode == 1)
+                r = tfsd_put(u->path, u->data, u->size) ? 0 : -1;
+            kfree(u->data);
+            u->data  = 0;
+            u->inuse = 0;
+        }
+        f->rax = (uint64_t)r;
+        break;
+    }
+    default:
+        f->rax = (uint64_t)-1;
+        break;
+    }
+}
+
+void syscall_init(void) {
+    idt_register_handler(0x80, syscall_handler);
+}
+
+long syscall_exit_code(void) { return g_exit_code; }
+int  syscall_exit_seen(void) { return g_exit_seen; }
+
+long syscall_exit_code_of(const char *name) {
+    for (int i = 0; i < g_exit_count; i++)
+        if (strncmp(g_exits[i].name, name, THREAD_NAME_MAX) == 0)
+            return g_exits[i].code;
+    return -1;
+}
+
+int syscall_exit_seen_of(const char *name) {
+    for (int i = 0; i < g_exit_count; i++)
+        if (strncmp(g_exits[i].name, name, THREAD_NAME_MAX) == 0)
+            return g_exits[i].seen;
+    return 0;
+}
+
+uint64_t syscall_last_user_cs(void) { return g_last_user_cs; }
+uint64_t syscall_last_uptime(void) { return g_last_uptime; }
