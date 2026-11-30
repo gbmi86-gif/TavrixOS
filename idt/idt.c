@@ -2,6 +2,7 @@
  * IRQ forwarding to io/interrupts.c and per-vector handler registry.
  */
 #include "idt/idt.h"
+#include "../memory/page.h"
 #include "io/interrupts.h"
 #include "kprintf.h"
 #include "kernel/kernel.h"
@@ -110,13 +111,14 @@ void isr_dispatch(isr_frame_t *f) {
             extern const char *apic_stage_get(void);
             kprintf("[idt] apic stage at fault: %s\n", apic_stage_get());
         }
-        kprintf("[idt] exception %llu (%s) err=%llu rip=%p rsp=%p cr2=%p\n",
+        kprintf("[idt] exception %llu (%s) err=%llu rip=%p rsp=%p cr2=%p cr3=%x\n",
                 (unsigned long long)vec,
                 exc_names[vec],
                 (unsigned long long)f->error_code,
                 (void *)(uintptr_t)f->rip,
                 (void *)(uintptr_t)f->rsp,
-                (void *)(uintptr_t)cpu_read_cr2());
+                (void *)(uintptr_t)cpu_read_cr2(),
+                (unsigned)page_current_pml4());
         /* frame forensics: a cs/ss outside kernel code or a garbage rflags
          * means the interrupt frame itself was corrupted before the fault */
         kprintf("[idt] frame cs=%llx ss=%llx rflags=%llx ds=%llx es=%llx\n",

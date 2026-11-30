@@ -119,7 +119,7 @@ kmain(bootinfo)  →  console_init، cpu_init، gdt_init، idt_init،
   `system_reset` → بوت دوم → فایل سر جایش).
 - آینده: multi-tx journal ring، perms/uid، vnodes روی TFSD.
 
-### user — Ring 3 و دروازه‌ی syscall ✅ (0.8)
+### user — Ring 3 و دروازه‌ی syscall ✅ (0.9)
 - مسیر ورود به CPL 3: `thread_create_user` یک فریم کامل iret (ss/rsp/
   rflags/cs=0x1B/rip) روی پشته‌ی کرنلی تسک می‌سازد؛ `switch_ctx`
   «برمی‌گردد» به `user_iret_trampoline` که اول `sched_finish_switch`
@@ -148,6 +148,21 @@ kmain(bootinfo)  →  console_init، cpu_init، gdt_init، idt_init،
   1MiB VA (0x10000000 + i·0x100000) و پشته‌ی user جدا. `uload_ent_t`
   باید packed باشد — u64 بدون packed، sizeof را 40 می‌کند و parser
   از mkimage (گام 36) جدا می‌شود (BUG-013).
+- **فضای آدرس اختصاصی + fork (0.9)**: هر برنامه‌ی ring-3 یک
+  PML4 خصوصی دارد (page_new_pml4_user: کپی کامل نیمه‌ی کِرنل
+  شامل ناحیه‌ی per-CPU در PML4[16]، و بازسازی نیمه‌ی پایین به
+  شکل «کپی PDPT پایین + deep-copy در 0-1GB با خالی‌کردن بازه‌ی
+  کاربر 0x10000000-0x12000000») تا VGA/LAPIC/IOAPIC زیر CR3
+  فرزند زنده بمانند ولی صفحه‌های برنامه‌های دیگر نشت نکنند.
+  scheduler در هر switch با sched_switch_as فقط یک نوشتن CR3
+  می‌کند (task های ring-3 → AS مالک، بقیه → بوت).
+- **SYS_FORK داخل gate**: کپی تک‌تک صفحات حاضرِ کاربر والد از
+  طریق پنجره‌ی کپی (PAGE_COPY_VA در PML4[400]) و page_map_into
+  (رقص CR3 + page_map اثبات‌شده)؛ فرزند یک TCB با فریم کامل
+  والد می‌گیرد (user_iret_full_trampoline: پس از switch_ctx،
+  ثبات‌های volatile قبل از iretq بازیابی می‌شوند، rax=0) و
+  والد rax=pid فرزند. SYS_WAITPID در gate با thread_sleep_ms
+  روی exited/exit_code پ-پروسس بلاک می‌شود.
 - **stdin خط‌محور (0.8)**: ترمینال کرنل با فرمان `sh` کیبورد را
   تحویل می‌دهد (ui_desktop_key → syscall_stdin_push؛ echo هم در
   همان مسیر). SYS_READ(0) داخل gate با thread_sleep_ms بلاک

@@ -19,10 +19,19 @@ typedef struct process {
     uint32_t          thread_count;
     struct process   *next;
     uint8_t           status;        /* 0 running, 1 killed            */
+    /* fork/exec (0.9): real per-process address spaces */
+    uint8_t           user_as;       /* ring-3 task with private AS    */
+    struct process   *parent;        /* fork parent (0 = kernel spawn) */
+    volatile uint8_t  exited;        /* SYS_EXIT ran on this process   */
+    volatile long     exit_code;     /* code passed to SYS_EXIT        */
 } process_t;
 
 void        process_init(void);
 process_t  *process_create(const char *name);
+process_t  *process_create_user(const char *name, process_t *parent);
+void        process_exit(process_t *p, long code);
+process_t  *process_get_child(uint64_t id, process_t *parent);
+process_t  *process_list(void);           /* head of the registry (ro) */
 void        process_kill(process_t *p);
 process_t  *process_get(uint64_t id);
 uint64_t    process_count(void);

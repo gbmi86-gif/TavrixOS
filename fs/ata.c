@@ -8,6 +8,7 @@
  * transparently up to 64 sectors per call.
  */
 #include "fs/ata.h"
+#include "../cpu/spinlock.h"
 #include "io/io.h"
 
 #define ATA_DATA   0x1F0
@@ -137,22 +138,39 @@ static bool ata_rw(uint32_t lba, uint32_t count, void *buf, bool write) {
     return true;
 }
 
+/* one sector sequence must not interleave with another CPU's: the
+ * driver drives shared task-file registers with polling, so concurrent
+ * tf sd flushes vs uload archive reads corrupted both (smp4 BUG-019) */
+static spinlock_t ata_io_lock = SPINLOCK_INIT;
+
 bool ata_read_sectors(uint32_t lba, uint32_t count, void *buf) {
     if (count > 64)
         return false;
-    return ata_rw(lba, count, buf, false);
+    uint64_t fl = spin_lock_irqsave(&ata_io_lock);
+    bool ok = ata_rw(lba, count, buf, false);
+    spin_unlock_irqrestore(&ata_io_lock, fl);
+    return ok;
 }
 
 bool ata_write_sectors(uint32_t lba, uint32_t count, const void *buf) {
     if (count > 64)
         return false;
-    return ata_rw(lba, count, (void *)buf, true);
+    uint64_t fl = spin_lock_irqsave(&ata_io_lock);
+    bool ok = ata_rw(lba, count, (void *)buf, true);
+    spin_unlock_irqrestore(&ata_io_lock, fl);
+    return ok;
 }
 
 void ata_flush_cache(void) {
-    if (!ata_ok)
+    uint64_t fl = spin_lock_irqsave(&ata_io_lock);
+    if (!ata_ok) {
+        spin_unlock_irqrestore(&ata_io_lock, fl);
         return;
-    if (!wait_not_busy())
+    }
+    if (!wait_not_busy()) {
+        spin_unlock_irqrestore(&ata_io_lock, fl);
         return;
+    }
     outb(ATA_CMD, ATA_CMD_FLUSH);
+    spin_unlock_irqrestore(&ata_io_lock, fl);
 }

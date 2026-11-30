@@ -12,6 +12,7 @@
 #include "pmm.h"
 #include "cpu/cpu.h"
 #include "kernel/string.h"
+#include "kprintf.h"
 
 #define RECUR_IDX 510u
 
@@ -181,6 +182,104 @@ uint64_t page_new_pml4(void) {
     nw[PAGE_PML4_HIGH]  = pml4[PAGE_PML4_HIGH];
     pml4[PML4_SCRATCH] = 0;
     return frame;
+}
+
+/* frame staging helpers: reach an arbitrary physical frame through the
+ * dedicated copy window (PAGE_COPY_VA, PML4[400]) in the CURRENT space.
+ * Every step uses only the proven page_map/page_unmap primitives. */
+static bool frame_stage(uint64_t frame) {
+    return page_map(PAGE_COPY_VA, frame, PAGE_PRESENT | PAGE_WRITE);
+}
+
+static void frame_release(void) {
+    page_unmap(PAGE_COPY_VA);
+}
+
+/* fork/exec roots: like page_new_pml4 but the caller inherits NO user
+ * mappings. The low half is rebuilt as: copy of the parent's low PDPT
+ * (identity + VGA + LAPIC/IOAPIC MMIO stay visible to the kernel while
+ * running under this CR3) with the 0-1GB PD deep-copied and its user
+ * window (VA 0x10000000-0x12000000 -> PD entries 128..143) blanked, so
+ * no sibling program's pages leak into the new space. */
+uint64_t page_new_pml4_user(void) {
+    uint64_t root     = pmm_alloc();
+    uint64_t low_pdpt = pmm_alloc();
+    uint64_t pd0      = pmm_alloc();
+    if (!root || !low_pdpt || !pd0) {
+        if (root) pmm_free(root);
+        if (low_pdpt) pmm_free(low_pdpt);
+        if (pd0) pmm_free(pd0);
+        return 0;
+    }
+    frame_stage(root);     memset((void *)(uintptr_t)PAGE_COPY_VA, 0, 4096);
+    frame_stage(low_pdpt); memset((void *)(uintptr_t)PAGE_COPY_VA, 0, 4096);
+    frame_stage(pd0);      memset((void *)(uintptr_t)PAGE_COPY_VA, 0, 4096);
+    frame_release();
+
+    /* deep-copy the 0-1GB PD, blank the user window */
+    if (!frame_stage(pd0))
+        goto fail;
+    memcpy((void *)(uintptr_t)PAGE_COPY_VA,
+           (const void *)(uintptr_t)pd_view(0, 0), 4096);
+    {   /* PD entry i covers VA i*2MB within the first gigabyte */
+        volatile uint64_t *e = (volatile uint64_t *)(uintptr_t)PAGE_COPY_VA;
+        for (uint64_t i = 0x10000000ull >> 21; i < 0x12000000ull >> 21; i++)
+            e[i] = 0;
+    }
+    frame_release();
+
+    /* low PDPT: copy of the parent's PML4[0] target, entry 0 -> our PD */
+    if (!frame_stage(low_pdpt))
+        goto fail;
+    memcpy((void *)(uintptr_t)PAGE_COPY_VA,
+           (const void *)(uintptr_t)pdpt_view(0), 4096);
+    {   volatile uint64_t *e = (volatile uint64_t *)(uintptr_t)PAGE_COPY_VA;
+        e[0] = pd0 | PAGE_PRESENT | PAGE_WRITE;
+    }
+    frame_release();
+
+    /* seed the root: private low half + kernel halves + recursion */
+    volatile uint64_t *pml4 = pml4_view();
+    if (!frame_stage(root))
+        goto fail;
+    {   volatile uint64_t *e = (volatile uint64_t *)(uintptr_t)PAGE_COPY_VA;
+        /* copy the WHOLE kernel half: heap window, per-CPU region
+           (PML4[16]), AP trampoline, everything the kernel touches
+           while running under this CR3 - only slot 0 is rebuilt
+           privately and the recursion is re-pointed at our root */
+        for (uint64_t i = 1; i < 512; i++)
+            e[i] = pml4[i];
+        e[0]         = low_pdpt | PAGE_PRESENT | PAGE_WRITE;
+        e[RECUR_IDX] = root | PAGE_PRESENT | PAGE_WRITE;
+    }
+    frame_release();
+    return root;
+fail:
+    pmm_free(root);
+    pmm_free(low_pdpt);
+    pmm_free(pd0);
+    return 0;
+}
+
+/* map a page into an ARBITRARY address space root. The scratch-slot
+ * rent-and-walk trick turned out to be untrustworthy on real hardware
+ * here (the recursive walk disagreed with its own software reads), so
+ * this does the honest thing: switch CR3 to the target root, use the
+ * proven page_map(), switch back. All callers run in thread context
+ * (uload spawn, fork gate), never inside an IRQ, so a CR3 round trip
+ * is safe. The kernel halves are identical in every root, so the
+ * window where the child CR3 is loaded needs nothing special. */
+bool page_map_into(uint64_t root_phys, uint64_t vaddr, uint64_t paddr,
+                   uint64_t flags) {
+    if (!root_phys || (vaddr & 0xFFF) || (paddr & 0xFFF))
+        return false;
+    uint64_t prev = page_current_pml4();
+    if (prev == root_phys)
+        return page_map(vaddr, paddr, flags);
+    page_switch_pml4(root_phys);
+    bool ok = page_map(vaddr, paddr, flags);
+    page_switch_pml4(prev);
+    return ok;
 }
 
 void page_free_pml4(uint64_t pml4_phys) {

@@ -19,6 +19,12 @@
  */
 #include "scheduler.h"
 #include "../arch/x86-64/context.h"
+#include "../memory/page.h"
+#include "../process/process.h"
+
+/* boot/kernel PML4 (seeded at sched_init) - home space for tasks that
+   have no private address space */
+static uint64_t g_kernel_pml4;
 #include "time/timer.h"
 #include "cpu/cpu.h"
 #include "cpu/spinlock.h"
@@ -93,6 +99,7 @@ static tcb_t *rq_pop_head(void) {
 }
 
 void sched_init(void) {
+    g_kernel_pml4 = page_current_pml4();   /* boot/kernel space */
     rq_head = 0;
     uint32_t cpus = smp_cpu_count();
     if (cpus > SCHED_CPU_MAX)
@@ -191,6 +198,7 @@ static void schedule(void) {
     g_current[cpu] = next;
     g_last_out[cpu] = prev;
     next->state = THREAD_RUNNING;
+    sched_switch_as(next);           /* private AS for user tasks */
     switch_ctx(prev ? &prev->ksp : 0, next->ksp);   /* rq_lock held */
 
     sched_finish_switch();          /* on THIS task's next resume */
@@ -198,6 +206,17 @@ static void schedule(void) {
 
 /* every switch_ctx resume lands here once: release the inherited rq_lock
  * and requeue the displaced task (per-cpu g_last_out) */
+/* address-space rule (0.9): ring-3 tasks run in their owner's private
+ * PML4; every other task runs in the boot/kernel space. One CR3 write
+ * per switch at most. Called with the run-queue lock held. */
+void sched_switch_as(tcb_t *next) {
+    uint64_t want = g_kernel_pml4;
+    if (next->owner && next->owner->user_as && next->owner->pml4_phys)
+        want = next->owner->pml4_phys;
+    if (want && want != page_current_pml4())
+        page_switch_pml4(want);
+}
+
 void sched_finish_switch(void) {
     uint32_t cpu = cpu_idx();
     tcb_t *lo = g_last_out[cpu];
@@ -298,6 +317,7 @@ static void schedule_dead(void) {
     g_last_out[cpu] = 0;            /* dead task: nothing to adopt */
     next->state = THREAD_RUNNING;
     prev->state = THREAD_DEAD;      /* never requeued, never resumed */
+    sched_switch_as(next);          /* adopt the incoming task's AS  */
     switch_ctx(&prev->ksp, next->ksp);   /* rq_lock held */
     sched_finish_switch();          /* never reached (this task is DEAD) */
     for (;;)

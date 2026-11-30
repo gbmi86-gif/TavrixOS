@@ -12,6 +12,7 @@
 #include "kernel/string.h"
 #include "kernel/kernel.h"
 #include "../arch/x86-64/context.h"
+#include "../idt/idt.h"
 #include "kprintf.h"
 
 slab_cache_t g_tcb_cache;
@@ -117,6 +118,59 @@ tcb_t *thread_create_user(const char *name, uint64_t entry_va,
     sp[9]  = 0x202;                               /* rflags: IF=1 */
     sp[10] = ustack_top;                          /* user rsp */
     sp[11] = GDT_USER_DATA | 3;                   /* ss */
+    t->ksp = (uint64_t)(uintptr_t)sp;
+    return t;
+}
+
+tcb_t *thread_create_user_fork(const char *name, const void *vframe) {
+    const isr_frame_t *f = vframe;
+    tcb_t *t = slab_alloc(&g_tcb_cache);
+    if (!t)
+        return 0;
+    memset(t, 0, sizeof(*t));
+    strncpy(t->name, name, THREAD_NAME_MAX - 1);
+    uint64_t fl = spin_lock_irqsave(&list_lock);
+    t->id      = next_tid++;
+    t->nice    = 0;
+    t->weight  = sched_weight_of(0);
+    t->state   = THREAD_CREATED;
+    t->stack_size = THREAD_STACK_SIZE;
+    t->cpu_pin = 0;                  /* ring 3 is BSP-only */
+    t->sl_next = g_thread_list;
+    g_thread_list = t;
+    spin_unlock_irqrestore(&list_lock, fl);
+
+    t->stack = kmalloc(t->stack_size);
+    if (!t->stack) {
+        slab_free(&g_tcb_cache, t);
+        return 0;
+    }
+    /* mirror switch_ctx + user_iret_full_trampoline: six callee-saved
+     * slots, return into the full trampoline, then the volatile GPRs
+     * (rax = 0: fork's child return value), then the iret frame */
+    uint64_t *sp = (uint64_t *)(((uint64_t)t->stack + t->stack_size) & ~0xFull);
+    sp -= 6 + 1 + 9 + 5;
+    sp[0]  = f->r15;
+    sp[1]  = f->r14;
+    sp[2]  = f->r13;
+    sp[3]  = f->r12;
+    sp[4]  = f->rbx;
+    sp[5]  = f->rbp;
+    sp[6]  = (uint64_t)(uintptr_t)user_iret_full_trampoline;
+    sp[7]  = 0;                      /* rax: child sees fork() == 0     */
+    sp[8]  = f->rdi;
+    sp[9]  = f->rsi;
+    sp[10] = f->rdx;
+    sp[11] = f->rcx;
+    sp[12] = f->r8;
+    sp[13] = f->r9;
+    sp[14] = f->r10;
+    sp[15] = f->r11;
+    sp[16] = f->rip;                 /* back in userland, after int 0x80 */
+    sp[17] = f->cs;
+    sp[18] = f->rflags;
+    sp[19] = f->rsp;
+    sp[20] = f->ss;
     t->ksp = (uint64_t)(uintptr_t)sp;
     return t;
 }

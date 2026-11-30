@@ -15,4 +15,8 @@ void thread_start(void);
 /* ring-3 first-resume path: finish_switch() then iretq into CPL 3 */
 void user_iret_trampoline(void);
 
+/* fork-child first-resume path: finish_switch(), restore the volatile
+ * GPRs carried below the frame (rax first = 0), then iretq */
+void user_iret_full_trampoline(void);
+
 #endif /* TAVRIX_ARCH_CONTEXT_H */

@@ -2,7 +2,7 @@
 
 TavrixOS یک هسته‌ی آموزشی-تحقیقی ۶۴بیتی برای x86-64 است که از بوت BIOS تا long mode را با زنجیره‌ی دوردی خودش طی می‌کند و کاملاً مستقل از بوت‌لودر طراحی شده است.
 
-## وضعیت فعلی — نسخه‌ی 0.8 (نوامبر ۲۰۲۶)
+## وضعیت فعلی — نسخه‌ی 0.9 (نوامبر ۲۰۲۶)
 
 | مرحله‌ی بوت | وضعیت | تأیید |
 |---|---|---|
@@ -19,6 +19,7 @@ TavrixOS یک هسته‌ی آموزشی-تحقیقی ۶۴بیتی برای x86-
 | **Ring 3 + syscall** — دروازه‌ی int 0x80 با DPL=3، TSS با rsp0 پ-تسک، سگمنت‌های user، لودر آرشیو چند-برنامه‌ای از ایمیج، process حقیقی «hello» | ✅ کار می‌کند | تست ۲۱ + لاگ `[user] hello ... exited with code 0` |
 | **userland فایل‌محور** — SYS_OPEN/READ/CLOSE روی TFSD (journal + CRC) از CPL 3، جدول fd پ-پروسس، برنامه‌ی «fsdemo» که فایل می‌سازد/می‌نویسد/می‌خواند | ✅ کار می‌کند | تست ۲۲ + `fsdemo.txt` روی دیسد بعد از reboot (`ls`) |
 | **شل ring-3** — برنامه‌ی «sh» با stdin خط‌محور (SYS_READ(0))، تحویل کیبورد با فرمان `sh` در ترمینال کرنل، دستورهای echo/write/cat/uptime از CPL 3 | ✅ کار می‌کند | تست ۲۳: تزریق `probe` → خروج 77 (تک‌هسته و ۴هسته) |
+| **fork/waitpid با فضای آدرس اختصاصی** — هر برنامه‌ی ring-3 در PML4 خودش (CR3-switch در scheduler)، SYS_FORK کپی کامل صفحات کاربر، SYS_WAITPID با کد خروج، اثبات ایزولاسیون از CPL 3 با «forkdemo» | ✅ کار می‌کند | تست ۲۴: فرزند exit 42، حافظه‌ی پدر دست‌نخورده، دو root متمایز (تک‌هسته و ۴هسته) |
 | تست‌های خود کرنل (۱۹ مورد در دو فاز) | ✅ 19/19 | `ALL TESTS PASSED` روی سریال |
 
 ## بیلد
@@ -51,7 +52,7 @@ kernel/      kernel.c، kprintf، string، tests (۱۸ تست در دو فاز)
 gdt/ idt/    مدیریت سگمنت‌ها و گیت‌های وقفه (سگمنت‌های یوزر + TSS)
 cpu/ io/     پرت‌ها، سریال، VGA، کیبورد، ماوس PS/2 (io/mouse.c)
 fs/          ata.c (ATA PIO)، tfsd.c (TFSD با امضای 1HrL: 4K/inode/چکسام/ژورنال)، ramfs.c، store.c
-user/        syscall.c (دروازه‌ی int 0x80 + fd + stdin)، uload.c (لودر آرشیو + spawn)، hello.c، fsdemo.c، sh.c، user.ld.tmpl
+user/        syscall.c (دروازه‌ی int 0x80 + fd + stdin + fork)، uload.c (آرشیو کش‌شده + spawn در AS اختصاصی)، hello.c، fsdemo.c، sh.c، forkdemo.c، user.ld.tmpl
 drivers/     drvman.c (مدیر+لودر)، devmgr.c، pci.c، blkdev.c، devtree.c،
              ata_drv.c، serial_drv.c، monitor_drv.c، net_e1000.c، sata_ahci.c، usb_uhci.c
 acpi/ apic/  ACPI (RSDP/MADT) و LAPIC/IO-APIC + تایمر کالیبره + SMP INIT/SIPI

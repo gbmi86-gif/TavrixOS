@@ -48,6 +48,25 @@ user_iret_trampoline:
     call user_ring3_bootstrap_c
     iretq
 
+; user_iret_full_trampoline: first resume of a FORKED ring-3 child.
+; switch_ctx already restored the callee-saved set (r15..rbp); this
+; stub then restores the volatile GPRs the fork frame carries
+; (rax first: 0 = "I am the child"), runs the usual bootstrap, and
+; iretq continues the parent's syscall return path in the child.
+global user_iret_full_trampoline
+user_iret_full_trampoline:
+    call user_ring3_bootstrap_c        ; may clobber volatile regs
+    pop rax
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop r8
+    pop r9
+    pop r10
+    pop r11
+    iretq
+
 ; thread_start: entry point executed by every newly created thread.
 ; Called by scheduler via switch_ctx when the fresh context runs for the
 ; first time; the C side supplies the thread function through the TCB.
