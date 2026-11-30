@@ -174,3 +174,18 @@
     غیرقابل‌اعتماد بود → page_map_into با رقص CR3 بازنویسی شد.
   - BUG-020: درایور ATA قفل SMP نداشت + uload هر بار آرشیو را از
     دیسک می‌خواند → شکست spawn روی ۴ هسته.
+
+## 0.10 — 2026-11-30
+
+- **جدول fd پ-پروسس + وراثت fork**:
+  - ufile_t × 16 داخل process_t؛ دروازه‌ی syscall از جدول مالک
+    استفاده می‌کند (OPEN/READ/WRITE/CLOSE).
+  - SYS_FORK: process_dup_files — کپی خصوصی جدول + deep-copy
+    بافرها؛ خروج فرایند: process_close_files (flush به TFSD).
+  - user/fddemo.c (برنامه‌ی پنجم، slot 0x10400000): فرزند با fd
+    ارثی می‌نویسد، child.txt خودش را باز/بسته می‌کند، exit 42؛
+    پدر بعد از waitpid با همان fd می‌نویسد (اثبات بقا) و محتوای
+    child.txt را بازخوانی می‌کند.
+  - تست ۲۵: کدهای خروج + بررسی سمت کرنل که TFSD واقعاً
+    FROM-CHILD را نگه داشته.
+- BUG-021 در BUGS.fa.md.

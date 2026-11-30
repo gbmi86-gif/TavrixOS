@@ -25,7 +25,7 @@
 #define ULOAD_SECTORS    32              /* 16 KiB archive cap             */
 #define ULOAD_MAGIC      0x41525654u     /* "TVRA" little-endian           */
 #define ULOAD_VERSION    2
-#define ULOAD_MAX_PROGS  4
+#define ULOAD_MAX_PROGS  5
 #define STACK_BASE       0x11000000ull
 #define STACK_STRIDE     0x100000ull
 #define STACK_PAGES      4               /* 16 KiB per program             */

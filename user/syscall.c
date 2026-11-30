@@ -103,18 +103,9 @@ void syscall_stdin_user_mode_set(int on) { g_stdin_user_mode = on; }
 int  syscall_stdin_user_mode(void)    { return g_stdin_user_mode; }
 int  syscall_stdin_waiter(void)       { return g_stdin_waiting; }
 
-/* userland fd table: fd = slot index + 3 (0/1/2 reserved) */
-#define UFILE_MAX 16
-#define UFILE_CAP 4096
-typedef struct {
-    int      inuse;
-    uint64_t owner_tid;
-    char     path[TFS_PATH_MAX];
-    int      mode;              /* 0 read, 1 write/create           */
-    char    *data;              /* kernel-side whole-file buffer    */
-    uint32_t size, pos;
-} ufile_t;
-static ufile_t g_files[UFILE_MAX];
+/* the fd table moved into process_t (0.10): fd = slot index + 3,
+ * 0/1/2 reserved; each process owns UFILE_MAX private slots and fork
+ * duplicates the whole table (process_dup_files) - BUG-021 */
 
 /* single-address-space userland lives in its own VA window */
 #define USER_VA_LO 0x0000000010000000ull
@@ -160,6 +151,7 @@ static void syscall_handler(isr_frame_t *f) {
         g_last_user_cs = f->cs;          /* CPL-3 evidence for the tests */
     tcb_t *cur = sched_current();
     uint64_t tid = cur ? cur->id : 0;
+    ufile_t *uf = (cur && cur->owner) ? cur->owner->files : 0;
 
     switch (f->rax) {
     case SYS_WRITE: {
@@ -172,8 +164,8 @@ static void syscall_handler(isr_frame_t *f) {
             }
         } else {                         /* file append (fd >= 3) */
             int i = (int)f->rdi - 3;
-            ufile_t *u = &g_files[i];
-            if (i >= 0 && i < UFILE_MAX && u->inuse && u->owner_tid == tid &&
+            ufile_t *u = uf ? &uf[i] : 0;
+            if (u && i >= 0 && i < UFILE_MAX && u->inuse && u->owner_tid == tid &&
                 u->mode == 1 && f->rdx > 0 && f->rdx <= UFILE_CAP &&
                 u->size + f->rdx <= UFILE_CAP && user_mem_ok(f->rsi, f->rdx)) {
                 memcpy(u->data + u->size, (const void *)(uintptr_t)f->rsi,
@@ -236,6 +228,7 @@ static void syscall_handler(isr_frame_t *f) {
             f->rax = -1;
             break;
         }
+        process_dup_files(cp, par, ct->id);   /* fd inheritance */
         process_attach_thread(cp, ct);
         thread_launch(ct);
         kprintf("[user] fork: pid %llu (as %x) -> child pid %llu (as %x)\n",
@@ -263,8 +256,10 @@ static void syscall_handler(isr_frame_t *f) {
     case SYS_EXIT:
         g_exit_code = (long)f->rdi;
         g_exit_seen = 1;
-        if (cur && cur->owner)
+        if (cur && cur->owner) {
+            process_close_files(cur->owner);   /* flush open write files */
             process_exit(cur->owner, (long)f->rdi);
+        }
         if (cur)
             record_exit(cur->name, (long)f->rdi);
         kprintf("[user] %s exited with code %u\n",
@@ -286,8 +281,10 @@ static void syscall_handler(isr_frame_t *f) {
         long fd = -1;
         if (copy_user_str(path, f->rdi, TFS_PATH_MAX - 1) &&
             (f->rsi == 0 || f->rsi == 1)) {
+            if (!uf)
+                break;
             for (int i = 0; i < UFILE_MAX && fd < 0; i++) {
-                ufile_t *u = &g_files[i];
+                ufile_t *u = &uf[i];
                 if (u->inuse)
                     continue;
                 u->data = kmalloc(UFILE_CAP);
@@ -332,8 +329,8 @@ static void syscall_handler(isr_frame_t *f) {
             break;
         }
         int i = (int)f->rdi - 3;
-        ufile_t *u = &g_files[i];
-        if (i >= 0 && i < UFILE_MAX && u->inuse && u->owner_tid == tid &&
+        ufile_t *u = uf ? &uf[i] : 0;
+        if (u && i >= 0 && i < UFILE_MAX && u->inuse && u->owner_tid == tid &&
             u->mode == 0 && user_mem_ok(f->rsi, f->rdx)) {
             uint64_t n = u->size - u->pos;
             if (n > f->rdx)
@@ -348,8 +345,8 @@ static void syscall_handler(isr_frame_t *f) {
     case SYS_CLOSE: {
         long r = -1;
         int i = (int)f->rdi - 3;
-        ufile_t *u = &g_files[i];
-        if (i >= 0 && i < UFILE_MAX && u->inuse && u->owner_tid == tid) {
+        ufile_t *u = uf ? &uf[i] : 0;
+        if (u && i >= 0 && i < UFILE_MAX && u->inuse && u->owner_tid == tid) {
             r = 0;
             if (u->mode == 1)
                 r = tfsd_put(u->path, u->data, u->size) ? 0 : -1;

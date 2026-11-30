@@ -4,6 +4,7 @@
 #include "threads/threads.h"
 #include "process.h"
 #include "memory/page.h"
+#include "../fs/tfsd.h"
 #include "memory/heap.h"
 #include "memory/slab.h"
 #include "kernel/string.h"
@@ -80,6 +81,51 @@ process_t *process_list(void) {
 void process_kill(process_t *p) {
     if (p)
         p->status = 1;
+}
+
+/* process exit housekeeping: flush write-mode buffers to TFSD and
+ * free the read/write buffers - the fd table is private per process,
+ * so this cannot disturb any other process's open files */
+void process_close_files(process_t *p) {
+    if (!p)
+        return;
+    for (int i = 0; i < UFILE_MAX; i++) {
+        ufile_t *u = &p->files[i];
+        if (!u->inuse)
+            continue;
+        if (u->mode == 1 && u->data)
+            tfsd_put(u->path, u->data, u->size);
+        if (u->data) {
+            kfree(u->data);
+            u->data = 0;
+        }
+        u->inuse = 0;
+    }
+}
+
+/* fork: the child inherits a private COPY of the parent's table
+ * (classic fork fd semantics). Buffers are deep-copied so the two
+ * sides never share memory; on kmalloc failure the child loses that
+ * slot but the parent is untouched. */
+void process_dup_files(process_t *dst, process_t *src, uint64_t tid) {
+    if (!dst || !src)
+        return;
+    for (int i = 0; i < UFILE_MAX; i++) {
+        ufile_t *du = &dst->files[i];
+        ufile_t *su = &src->files[i];
+        *du = *su;
+        du->owner_tid = tid;
+        if (!su->inuse)
+            continue;
+        du->data = 0;
+        if (su->data) {
+            du->data = kmalloc(UFILE_CAP);
+            if (du->data)
+                memcpy(du->data, su->data, UFILE_CAP);
+            else
+                du->inuse = 0;             /* best effort for the child */
+        }
+    }
 }
 
 process_t *process_get(uint64_t id) {
