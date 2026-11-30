@@ -42,7 +42,7 @@ done
 
 echo "--- linking tavrix.elf ---"
 gcc $CFLAGS -nostdlib -no-pie -T linker/kernel.ld \
-    -Wl,--build-id=none -Wl,-z,noexecstack \
+    -Wl,--build-id=none -Wl,-z,noexecstack -Wl,-Map,build/tavrix.map \
     -o build/tavrix.elf "$OBJ"/*.o
 
 echo "--- objcopy -> kernel.bin ---"
@@ -51,7 +51,7 @@ objcopy -O binary build/tavrix.elf build/kernel.bin
 echo "--- user programs (ring 3) ---"
 UFLAGS="-ffreestanding -fno-stack-protector -fno-pic -fno-pie -mno-red-zone \
  -mno-mmx -mno-sse -mno-sse2 -O2"
-USERPROGS="hello fsdemo sh"
+USERPROGS="hello fsdemo sh forkdemo"
 _ui=0
 for p in $USERPROGS; do
     _base=$((0x10000000 + _ui * 0x100000))

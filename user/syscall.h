@@ -17,6 +17,9 @@
                         /*   -> rax = fd or -1                            */
 #define SYS_READ    5   /* rdi=fd rsi=buf rdx=len -> rax=n, 0 eof, -1 err */
 #define SYS_CLOSE   6   /* rdi=fd (flushes write mode to TFSD) -> 0/-1    */
+#define SYS_GETPID  7   /* -> rax = pid of the owning process             */
+#define SYS_FORK    8   /* duplicate the task: rax = 0 child, pid parent  */
+#define SYS_WAITPID 9   /* rdi=child pid -> rax = exit code (-2 timeout)  */
 
 /* stdin plumbing (see syscall.c): the kernel terminal hands the
  * keyboard over ("sh" command), keys flow here, SYS_READ(0) serves

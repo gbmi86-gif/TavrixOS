@@ -165,7 +165,7 @@ add_custom_target(bootasm DEPENDS
 # ---- ring-3 user programs (archive embedded at byte 48 MiB) ----
 # one 1 MiB VA slot per program: 0x10000000 + i * 0x100000, kept in
 # sync with scripts/mkimage.py (USER_BASE / USER_STRIDE)
-set(USER_PROGS hello fsdemo sh)
+set(USER_PROGS hello fsdemo sh forkdemo)
 set(_ui 0)
 foreach(p ${USER_PROGS})
     math(EXPR _ubase "0x10000000 + ${_ui} * 0x100000")

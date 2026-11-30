@@ -27,7 +27,21 @@ bool     page_remap_flags(uint64_t vaddr, uint64_t flags);
 
 /* create a fresh PML4 with the kernel mappings copied (for processes) */
 uint64_t page_new_pml4(void);
+/* same, but PML4[0] becomes a NEW EMPTY PDPT: the caller gets no user
+   mappings at all (fork/exec isolation; page_new_pml4 shares the parent's
+   whole low half, which is useless for private user space) */
+uint64_t page_new_pml4_user(void);
 void     page_free_pml4(uint64_t pml4_phys);    /* frees it (frames leak) */
+
+/* map a page into an ARBITRARY address space root without switching CR3:
+   the target root is temporarily linked into the current PML4's scratch
+   slot (385) and the 4-level descent runs through the recursive views */
+bool     page_map_into(uint64_t root_phys, uint64_t vaddr, uint64_t paddr,
+                       uint64_t flags);
+
+/* dedicated scratch VA (PML4[386], unused slot) used to reach arbitrary
+   physical frames from the current address space: map, memcpy, unmap */
+#define PAGE_COPY_VA 0xffffc80000000000ull   /* PML4[400]: free slot, far from heap(384) */
 
 /* load a page-table root into CR3 */
 void page_switch_pml4(uint64_t pml4_phys);

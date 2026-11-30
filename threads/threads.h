@@ -47,6 +47,9 @@ void    threads_init(void);
 tcb_t  *thread_create(const char *name, void (*fn)(void *), void *arg, int nice);
 tcb_t  *thread_create_user(const char *name, uint64_t entry_va,
                            uint64_t ustack_top, int nice); /* CPL-3 task */
+tcb_t  *thread_create_user_fork(const char *name, const void *frame);
+/* fork child: full register copy of the parent's syscall frame, rax
+ * forced to 0 ("I am the child"); frame = const isr_frame_t*          */
 void    thread_launch(tcb_t *t);     /* enqueue into the scheduler      */
 void    thread_sleep_ms(uint32_t ms);/* must be called in-thread        */
 void    thread_exit(void) __attribute__((noreturn));

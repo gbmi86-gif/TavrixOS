@@ -440,6 +440,45 @@ static void test_usershell(void) {
     test_report("usershell: ring-3 shell executes a keyboard line", ok);
 }
 
+static void test_forkexec(void) {
+    /* forkdemo: parent forks, child overwrites ITS page copy and exits
+       42, parent waitpid(42) + verifies its own memory untouched. The
+       boot-time spawn already ran the same program, so this test keys
+       on the freshly created process ids (record_exit flags from the
+       earlier run are stale by design). */
+    uint64_t max_id = 0;
+    for (process_t *p = process_list(); p; p = p->next)
+        if (p->id > max_id)
+            max_id = p->id;
+    bool spawned = uload_spawn("forkdemo");
+    process_t *parent = 0, *child = 0;
+    uint64_t dl = timer_ms() + 5000;
+    while (timer_ms() < dl) {
+        parent = 0;
+        child = 0;
+        for (process_t *p = process_list(); p; p = p->next) {
+            if (!p->user_as || strncmp(p->name, "forkdemo", 8) != 0 ||
+                p->id <= max_id)
+                continue;
+            if (p->parent) {
+                if (!child)
+                    child = p;
+            } else if (!parent) {
+                parent = p;
+            }
+        }
+        if (parent && child && parent->exited)
+            break;
+        thread_sleep_ms(10);
+    }
+    bool ok = spawned && parent && child;
+    ok = ok && parent->exited && parent->exit_code == 0;
+    ok = ok && child->exited && child->exit_code == 42;
+    ok = ok && parent->pml4_phys && child->pml4_phys &&
+         parent->pml4_phys != child->pml4_phys;
+    test_report("forkexec: fork/waitpid across private address spaces", ok);
+}
+
 void tests_run_pre_sched(void) {
     t_pass = t_fail = t_skip = 0;
     kprintf("\n--- TavrixOS self tests (phase 1, boot context) ---\n");
@@ -658,6 +697,7 @@ void tests_finish(void) {
     test_usermode();
     test_userfs();
     test_usershell();
+    test_forkexec();
 
     kprintf("\n--- verdict: %d passed, %d failed ---\n", t_pass, t_fail);
     if (t_skip)

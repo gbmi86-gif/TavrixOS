@@ -23,7 +23,7 @@
 | `a` | A20 با تست wrap تأیید شد — زنجیره‌ی int15h/0x92/8042 بعد از `b` و قبل از `u` اجرا می‌شود |
 | `A` | A20 با هیچ روشی باز نشد — stage2 با پیام روی VGA متوقف می‌شود |
 | `K` | اولین دستور کرنل — بعد از `L\n` چاپ می‌شود (از رفع باگ ۱۴ در 2026-11-27 فعال) |
-| بنر کرنل | `TavrixOS 0.8 (x86-64) modular kernel` + خط `[boot] kernel <bytes> at phys 0x100000, media=… block=…` — خروجی عادی kmain روی COM1 (نسخه از `TAVRIX_VERSION` در kernel.h) |
+| بنر کرنل | `TavrixOS 0.9 (x86-64) modular kernel` + خط `[boot] kernel <bytes> at phys 0x100000, media=… block=…` — خروجی عادی kmain روی COM1 (نسخه از `TAVRIX_VERSION` در kernel.h) |
 
 ## باگ‌هایی که پیدا و رفع شدند
 

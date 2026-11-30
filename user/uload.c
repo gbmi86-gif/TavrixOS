@@ -46,13 +46,22 @@ typedef struct __attribute__((packed)) {
 } uload_ent_t;                            /* 36 bytes, sector 1 */
 
 static uint8_t img[ULOAD_SECTORS * 512];
+static bool img_loaded;
 
 bool uload_available(void) {
+    /* the archive is immutable once on disk: read it once and keep it
+       (BUG-019 - every spawn used to re-read 16 KiB from ATA, racing
+       tfsd journal flushes under SMP) */
+    if (img_loaded)
+        return true;
     if (!ata_active() || !ata_read_sectors(USER_IMG_LBA, ULOAD_SECTORS, img))
         return false;
     uload_hdr_t *h = (uload_hdr_t *)img;
-    return h->magic == ULOAD_MAGIC && h->version == ULOAD_VERSION &&
-           h->count > 0 && h->count <= ULOAD_MAX_PROGS;
+    if (h->magic != ULOAD_MAGIC || h->version != ULOAD_VERSION ||
+        h->count == 0 || h->count > ULOAD_MAX_PROGS)
+        return false;
+    img_loaded = true;
+    return true;
 }
 
 /* load + launch archive program i (dir entry index) */
@@ -70,13 +79,20 @@ static bool uload_spawn_at(uint32_t i) {
             return false;
         e->name[15] = 0;                  /* bounded print */
 
+        /* every ring-3 program now runs in a PRIVATE address space:
+         * process_create_user hands out an empty-user PML4 and we map
+         * payload + stack into it through page_map_into; payload bytes
+         * are staged through the kernel copy window (PAGE_COPY_VA) so
+         * no CR3 dance is needed */
+        process_t *pr = process_create_user(e->name, 0);
+        if (!pr)
+            return false;
         uint32_t pages = (e->size + 4095) / 4096;
         for (uint32_t p = 0; p < pages; p++) {
             uint64_t fr = pmm_alloc();
             if (!fr)
                 return false;
-            if (!vmm_map(e->entry + p * 4096ull, fr,
-                         PAGE_PRESENT | PAGE_WRITE | PAGE_USER)) {
+            if (!page_map(PAGE_COPY_VA, fr, PAGE_PRESENT | PAGE_WRITE)) {
                 pmm_free(fr);
                 return false;
             }
@@ -84,24 +100,26 @@ static bool uload_spawn_at(uint32_t i) {
             uint32_t n = e->size - p * 4096;
             if (n > 4096)
                 n = 4096;
-            memcpy((void *)(uintptr_t)(e->entry + p * 4096ull),
-                   img + off, n);
+            memcpy((void *)(uintptr_t)PAGE_COPY_VA, img + off, n);
+            page_unmap(PAGE_COPY_VA);
+            if (!page_map_into(pr->pml4_phys, e->entry + p * 4096ull, fr,
+                               PAGE_PRESENT | PAGE_WRITE | PAGE_USER)) {
+                pmm_free(fr);
+                return false;
+            }
         }
         uint64_t stack_lo = STACK_BASE + i * STACK_STRIDE;
         for (uint32_t p = 0; p < STACK_PAGES; p++) {
             uint64_t fr = pmm_alloc();
             if (!fr)
                 return false;
-            if (!vmm_map(stack_lo + p * 4096ull, fr,
-                         PAGE_PRESENT | PAGE_WRITE | PAGE_USER)) {
+            if (!page_map_into(pr->pml4_phys, stack_lo + p * 4096ull, fr,
+                               PAGE_PRESENT | PAGE_WRITE | PAGE_USER)) {
                 pmm_free(fr);
                 return false;
             }
         }
 
-        process_t *pr = process_create(e->name);
-        if (!pr)
-            return false;
         tcb_t *t = thread_create_user(e->name, e->entry,
                                       stack_lo + STACK_PAGES * 4096ull, 0);
         if (!t) {
@@ -110,9 +128,10 @@ static bool uload_spawn_at(uint32_t i) {
         }
         process_attach_thread(pr, t);
         thread_launch(t);
-        kprintf("[user] %s: %u B loaded at %p (entry %p), ring-3 task started\n",
+        kprintf("[user] %s: %u B loaded at %p (entry %p, private AS %x), ring-3 started\n",
                 e->name, (unsigned)e->size,
-                (void *)(uintptr_t)e->entry, (void *)(uintptr_t)e->entry);
+                (void *)(uintptr_t)e->entry, (void *)(uintptr_t)e->entry,
+                (unsigned)pr->pml4_phys);
     }
     return true;
 }

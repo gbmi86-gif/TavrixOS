@@ -13,6 +13,9 @@
  * gets -1.
  */
 #include "syscall.h"
+#include "../memory/pmm.h"
+#include "../process/process.h"
+#include "../memory/page.h"
 #include "../idt/idt.h"
 #include "../gdt/gdt.h"
 #include "../io/io.h"
@@ -183,9 +186,85 @@ static void syscall_handler(isr_frame_t *f) {
         f->rax = (uint64_t)r;
         break;
     }
+    case SYS_FORK: {
+        /* duplicate the calling task into a fresh private address
+         * space: copy every present user page through the copy
+         * window, then build the child TCB from the live frame with
+         * rax = 0. Parent returns the child pid. */
+        process_t *par = cur ? cur->owner : 0;
+        if (!par || !par->user_as || !par->pml4_phys) {
+            f->rax = -1;
+            break;
+        }
+        char cname[THREAD_NAME_MAX];
+        strncpy(cname, par->name, THREAD_NAME_MAX - 2);
+        cname[THREAD_NAME_MAX - 2] = '+';
+        cname[THREAD_NAME_MAX - 1] = 0;
+        process_t *cp = process_create_user(cname, par);
+        if (!cp) {
+            f->rax = -1;
+            break;
+        }
+        bool ok = true;
+        for (uint64_t va = 0x10000000ull; va < 0x12000000ull; va += 4096) {
+            uint64_t pa = page_get_phys(va);
+            if (!pa)
+                continue;              /* unmapped in the parent      */
+            uint64_t fr = pmm_alloc();
+            if (!fr) {
+                ok = false;
+                break;
+            }
+            if (!page_map(PAGE_COPY_VA, fr, PAGE_PRESENT | PAGE_WRITE)) {
+                pmm_free(fr);
+                ok = false;
+                break;
+            }
+            memcpy((void *)(uintptr_t)PAGE_COPY_VA, (const void *)(uintptr_t)va,
+                   4096);
+            page_unmap(PAGE_COPY_VA);
+            if (!page_map_into(cp->pml4_phys, va, fr,
+                               PAGE_PRESENT | PAGE_WRITE | PAGE_USER)) {
+                pmm_free(fr);
+                ok = false;
+                break;
+            }
+        }
+        tcb_t *ct = ok ? thread_create_user_fork(cname, f) : 0;
+        if (!ct) {
+            process_kill(cp);
+            f->rax = -1;
+            break;
+        }
+        process_attach_thread(cp, ct);
+        thread_launch(ct);
+        kprintf("[user] fork: pid %llu (as %x) -> child pid %llu (as %x)\n",
+                (unsigned long long)par->id, (unsigned)par->pml4_phys,
+                (unsigned long long)cp->id, (unsigned)cp->pml4_phys);
+        f->rax = (long)cp->id;
+        break;
+    }
+    case SYS_WAITPID: {
+        process_t *par = cur ? cur->owner : 0;
+        process_t *c = process_get_child((uint64_t)f->rdi, par);
+        if (!c) {
+            f->rax = -1;               /* not our child / no process  */
+            break;
+        }
+        uint64_t dl = timer_ms() + 5000;
+        while (!c->exited && timer_ms() < dl)
+            thread_sleep_ms(5);        /* block the parent in-gate    */
+        f->rax = c->exited ? c->exit_code : -2;
+        break;
+    }
+    case SYS_GETPID:
+        f->rax = (cur && cur->owner) ? (long)cur->owner->id : 0;
+        break;
     case SYS_EXIT:
         g_exit_code = (long)f->rdi;
         g_exit_seen = 1;
+        if (cur && cur->owner)
+            process_exit(cur->owner, (long)f->rdi);
         if (cur)
             record_exit(cur->name, (long)f->rdi);
         kprintf("[user] %s exited with code %u\n",

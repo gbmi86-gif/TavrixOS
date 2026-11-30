@@ -28,6 +28,7 @@ void    sched_die(void);             /* current thread exits            */
 tcb_t  *sched_current(void);
 tcb_t  *sched_idle(void);
 void    sched_wake(tcb_t *t);        /* move SLEEPING->READY            */
+void    sched_switch_as(tcb_t *t);   /* load the task's address space  */
 uint32_t sched_weight_of(int nice);
 uint64_t sched_total_weight(void);
 uint64_t sched_runnable(void);

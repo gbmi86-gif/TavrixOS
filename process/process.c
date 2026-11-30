@@ -38,6 +38,45 @@ process_t *process_create(const char *name) {
     return p;
 }
 
+/* ring-3 process: replaces the shared-low PML4 with a genuinely private
+ * one (PML4[0] fresh and empty) - the caller then maps program/stack
+ * pages into it with page_map_into() */
+process_t *process_create_user(const char *name, process_t *parent) {
+    process_t *p = process_create(name);
+    if (!p)
+        return 0;
+    uint64_t priv = page_new_pml4_user();
+    if (!priv) {
+        p->status = 1;                     /* dead, will not be pickable */
+        return 0;
+    }
+    page_free_pml4(p->pml4_phys);          /* the shared-low root        */
+    p->pml4_phys = priv;
+    p->user_as   = 1;
+    p->parent    = parent;
+    return p;
+}
+
+void process_exit(process_t *p, long code) {
+    if (!p)
+        return;
+    p->exited    = 1;
+    p->exit_code = code;
+}
+
+process_t *process_get_child(uint64_t id, process_t *parent) {
+    if (!parent)
+        return 0;
+    for (process_t *p = procs; p; p = p->next)
+        if (p->id == id && p->parent == parent)
+            return p;
+    return 0;
+}
+
+process_t *process_list(void) {
+    return procs;
+}
+
 void process_kill(process_t *p) {
     if (p)
         p->status = 1;
@@ -66,12 +105,13 @@ void process_attach_thread(process_t *p, struct tcb *t) {
 }
 
 void process_dump(void) {
-    kprintf("[process] id name session group threads status\n");
+    kprintf("[process] id name as pml4 threads status\n");
     for (process_t *p = procs; p; p = p->next)
-        kprintf("[process] %llu %-10s %llu %llu %u %s\n",
+        kprintf("[process] %llu %-12s %s %x %u %s\n",
                 (unsigned long long)p->id, p->name,
-                (unsigned long long)p->session_id,
-                (unsigned long long)p->group_id,
+                p->user_as ? "private" : "shared ",
+                (unsigned)p->pml4_phys,
                 p->thread_count,
-                p->status ? "killed" : "running");
+                p->status ? "killed" :
+                    (p->exited ? "exited" : "running"));
 }
