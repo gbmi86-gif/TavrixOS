@@ -7,7 +7,7 @@
 
 /* single source of truth for the version: boot banner, splash,
  * title bar and status bar all expand this */
-#define TAVRIX_VERSION "0.12.1"
+#define TAVRIX_VERSION "0.12.2"
 
 void kmain(bootinfo_t *bi);
 void kernel_panic(const char *msg) __attribute__((noreturn));
