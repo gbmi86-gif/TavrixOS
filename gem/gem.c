@@ -64,6 +64,16 @@ static gwin_t wins[WIN_COUNT] = {
     { false, 350, 240, 400, 250, "About TavrixOS"     },
 };
 
+/* ---- window dragging (title-bar grab) ----
+ * The press edge routes through gem_press: a grab on an open window's
+ * title strip starts a drag, the gem thread follows the pointer with
+ * full desktop repaints (proven z-order) until the button is released
+ * (live button bits come from mouse_get_state). */
+#define TITLE_H 30                 /* gradient strip height in window() */
+static bool dragging;
+static int  drag_win;
+static uint32_t drag_offx, drag_offy;
+
 /* ---- shell state (SPSC: main thread produces keys, gem thread eats) */
 #define SH_LINES 10                 /* output ring                   */
 #define SH_LLEN  56
@@ -128,8 +138,8 @@ static void gem_mouse_irq(const mouse_event_t *ev) {
     cur_y = (uint32_t)ny;
     uint8_t b = ev->flags & 7;
     if ((b & 1) && !(prev_buttons & 1)) {  /* left button press edge    */
-        click_x = cur_x + 6;               /* the arrow tip             */
-        click_y = cur_y + 8;
+        click_x = cur_x;                   /* the hotspot is the arrow  */
+        click_y = cur_y;                   /* tip at the sprite origin  */
         click_pending = true;
     }
     prev_buttons = b;
@@ -449,18 +459,18 @@ static void gem_desktop_repaint(void) {
     r_stats_y = ly + 192;
     redraw_stats();
     gfx_text(lx, ly + 224,
-             "Buttons work, and keyboard shortcuts too: s shell,",
+             "Drag windows by their title bar; buttons + shortcuts too:",
              col_dim);
     gfx_text(lx, ly + 244,
-             "t tests, a about, g theme. Type help inside the shell!",
+             "s shell, t tests, a about, g theme. Type help in the shell!",
              col_dim);
 
     /* notes window */
     uint32_t nx = 140, ny = 584, nw = 400, nh = 136;
     window(nx, ny, nw, nh, "Gem notes");
-    gfx_text(nx + 16, ny + 40, "BUG-033 closed: pointer trail gone.",
+    gfx_text(nx + 16, ny + 40, "BUG-034 fixed: PS/2 rate 10 -> 200 Hz.",
              col_text);
-    gfx_text(nx + 16, ny + 62, "paint/erase at one consistent spot.",
+    gfx_text(nx + 16, ny + 62, "Windows drag by their title bar.",
              col_text);
     gfx_text(nx + 16, ny + 84, "v2: clicks + shell window inside Gem.",
              col_dim);
@@ -529,6 +539,55 @@ static void gem_click(uint32_t cx, uint32_t cy) {
         gem_desktop_repaint();
 }
 
+/* press routing (the gem thread and the selftests share this path):
+ * a grab on an open window's title strip starts a drag, everything
+ * else goes to the click router. Returns true when a drag started. */
+static bool gem_press(uint32_t cx, uint32_t cy) {
+    for (int i = 0; i < WIN_COUNT; i++) {
+        gwin_t *g = &wins[i];
+        if (!g->open)
+            continue;
+        if (cx >= g->x && cx < g->x + g->w &&
+            cy >= g->y && cy < g->y + TITLE_H &&
+            !hit_x_button(g, cx, cy)) {
+            dragging = true;
+            drag_win = i;
+            drag_offx = cx - g->x;
+            drag_offy = cy - g->y;
+            kprintf("[gem] drag start win %d\n", i);
+            return true;
+        }
+    }
+    gem_click(cx, cy);
+    return false;
+}
+
+/* follow the pointer while a drag is held. The dragged window stays
+ * fully on screen (below the top bar, above the taskbar) and the full
+ * desktop repaint keeps the proven draw order. */
+static void gem_drag_step(void) {
+    if (!dragging)
+        return;
+    gwin_t *g = &wins[drag_win];
+    uint32_t W = video_width(), H = video_height();
+    uint32_t nx = cur_x >= drag_offx ? cur_x - drag_offx : 0;
+    uint32_t ny = cur_y >= drag_offy ? cur_y - drag_offy : 0;
+    uint32_t xmax = (W > g->w) ? W - g->w : 0;
+    uint32_t ymax = (H - 66 > g->h) ? H - 66 - g->h : 0;
+    if (nx > xmax)
+        nx = xmax;
+    if (ny < 30)
+        ny = 30;                           /* keep the top bar clear    */
+    if (ny > ymax)
+        ny = ymax;
+    if (nx != g->x || ny != g->y) {
+        g->x = nx;
+        g->y = ny;
+        gem_desktop_repaint();
+    }
+    cursor_paint();
+}
+
 /* ---- refresh thread ---- */
 static void gem_thread(void *arg) {
     (void)arg;
@@ -576,17 +635,26 @@ static void gem_thread(void *arg) {
                 draw_shell();
         }
 
-        /* clicks */
+        /* clicks: a title-bar grab starts a drag, the rest routes */
         if (click_pending) {
             click_pending = false;
-            gem_click(click_x, click_y);
+            gem_press(click_x, click_y);
         }
 
-        /* pointer movement: erase the old spot, paint the new one.
-         * cursor_paint erases the previously drawn position itself, so
-         * an IRQ that fired while we slept cannot leave a trail. */
+        /* pointer movement / window dragging. cursor_paint erases the
+         * previously drawn position itself, so an IRQ that fired while
+         * we slept cannot leave a trail. */
+        mouse_state_t mst;
+        mouse_get_state(&mst);
+        if (dragging && !(mst.buttons & 1)) {
+            dragging = false;              /* button released mid-drag  */
+            kprintf("[gem] drag done\n");
+        }
         if (cur_moved && gem_ready) {
-            cursor_paint();
+            if (dragging)
+                gem_drag_step();           /* moves + repaints + paints */
+            else
+                cursor_paint();
             cur_moved = false;
         }
 
@@ -739,6 +807,48 @@ static bool cursor_move_selftest(void) {
     return true;
 }
 
+/* ---- drag + click routing regression: driven through the exact path
+ * the gem thread uses (gem_press / gem_drag_step), no mouse hardware.
+ * Clamps are chosen so the expected +120,+80 never hits them. ---- */
+static bool gem_drag_selftest(void) {
+    uint32_t H = video_height();
+    int t0 = theme;
+    gem_press(56, H - 36 + 12);        /* taskbar diamond -> theme 1  */
+    if (theme == t0) {
+        kprintf("[gem] FAIL drag: taskbar click did not route\n");
+        return false;
+    }
+    theme = t0;                        /* restore the wallpaper       */
+    bool was_open = wins[WIN_SHELL].open;
+    wins[WIN_SHELL].open = true;
+    gem_desktop_repaint();
+    gwin_t *g = &wins[WIN_SHELL];
+    uint32_t ox = g->x, oy = g->y;
+    if (!gem_press(g->x + 40, g->y + 14) || !dragging ||
+        drag_win != WIN_SHELL) {
+        kprintf("[gem] FAIL drag: title press did not grab\n");
+        wins[WIN_SHELL].open = was_open;
+        return false;
+    }
+    cur_x = g->x + 40 + 120;           /* synthetic pointer move      */
+    cur_y = g->y + 14 + 80;
+    gem_drag_step();
+    dragging = false;                  /* button released             */
+    bool ok = g->x == ox + 120 && g->y == oy + 80;
+    g->x = ox;                         /* restore the boot layout     */
+    g->y = oy;
+    wins[WIN_SHELL].open = was_open;
+    gem_desktop_repaint();             /* final paint must come first */
+    cursor_erase();                    /* ...the erase lands after it */
+    if (!ok) {
+        kprintf("[gem] FAIL drag: window did not follow\n");
+        return false;
+    }
+    kprintf("[gem] drag selftest ok (window moved +120,+80, "
+            "clicks routed)\n");
+    return true;
+}
+
 bool gem_start(void) {
     col_bar_bg      = gfx_rgb(24, 28, 44);
     col_bar_fg      = gfx_rgb(235, 238, 245);
@@ -778,14 +888,18 @@ bool gem_start(void) {
     click_pending = false;
     prev_buttons = 0;
     gem_ready = true;                      /* BEFORE the first draw     */
-    if (!cursor_trail_selftest() || !cursor_move_selftest()) {
+    if (!cursor_trail_selftest() || !cursor_move_selftest() ||
+        !gem_drag_selftest()) {
         gem_ready = false;
         console_vga_suppress(false);
         video_text_mode();
         return false;
     }
+    cursor_erase();                        /* selftests may have painted */
     cur_x = video_width() / 2;             /* the selftests moved it;   */
     cur_y = video_height() / 2;            /* park the pointer centred  */
+    cur_dx = cur_x;
+    cur_dy = cur_y;
     cur_drawn = false;
     cur_moved = false;
     if (mouse_present()) {

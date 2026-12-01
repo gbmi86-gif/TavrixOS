@@ -29,6 +29,7 @@
 #define CTL_WRITE_AUX    0xD4      /* next 0x60 byte goes to the mouse  */
 
 #define AUX_SET_DEFAULTS 0xF6
+#define AUX_SET_RATE     0xF3
 #define AUX_ENABLE_DATA  0xF4
 #define AUX_ACK          0xFA
 
@@ -155,6 +156,16 @@ void mouse_init(void) {
             outb(PS2_DATA, cfg);
     }
     if (present && (!aux_write_byte(AUX_SET_DEFAULTS) || !aux_expect(AUX_ACK)))
+        present = false;
+    /* BUG-034: the power-on default sample rate is 10 packets/sec -
+     * QEMU aggregates the deltas between samples and saturates them at
+     * +-255, so fast pointer motion loses counts (the cursor falls
+     * behind and can never reach the bottom/right of the screen) and
+     * quick clicks get swallowed between two samples. Raise it to
+     * 200 Hz before enabling data reporting. */
+    if (present && (!aux_write_byte(AUX_SET_RATE) || !aux_expect(AUX_ACK)))
+        present = false;
+    if (present && (!aux_write_byte(200) || !aux_expect(AUX_ACK)))
         present = false;
     if (present && (!aux_write_byte(AUX_ENABLE_DATA) || !aux_expect(AUX_ACK)))
         present = false;
