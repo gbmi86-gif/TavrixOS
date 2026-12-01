@@ -1,0 +1,1 @@
+TavrixOS is a hobby x86-64 operating system written in C/C++. It features a custom kernel, scheduler, memory management, and an AHCI driver. The project is licensed under GPL-3.0 and is currently under active development.
