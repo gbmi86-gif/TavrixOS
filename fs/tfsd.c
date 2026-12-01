@@ -16,6 +16,30 @@
 #include "time/time.h"
 #include "kernel/string.h"
 #include "kernel/kprintf.h"
+#include "../cpu/spinlock.h"
+
+static spinlock_t fs_lock;
+static bool tfsd_put_impl(const char *path, const void *data, uint32_t len);
+static bool tfsd_get_impl(const char *path, void *buf, uint32_t buflen,
+                          uint32_t *len_out);
+static bool tfsd_stat_impl(const char *path, uint32_t *size, bool *is_dir);
+static bool tfsd_size_impl(const char *path, uint32_t *len_out);
+static bool tfsd_delete_impl(const char *path);
+static bool tfsd_mkdir_impl(const char *path);
+static bool tfsd_rmdir_impl(const char *path);
+static bool tfsd_list_impl(const char *path, tfsd_ent_t *out, unsigned max,
+                           unsigned *count_out);
+static uint32_t tfsd_used_bytes_impl(void);
+static bool tfsd_remount_impl(void);
+static bool tfsd_debug_crash_put_impl(const char *path, const void *data,
+                                      uint32_t len);
+static bool tfsd_debug_corrupt_inode_impl(const char *path);
+/* BUG-023: one coarse lock around every public entry point. Until 0.9
+ * all callers came from a single thread; 0.10 made processes flush
+ * their fd table on exit (process_close_files -> tfsd_put) while other
+ * tasks read/stat concurrently, and the icache/journal state is not
+ * safe against that. The ATA layer takes its own lock underneath, so
+ * the lock order is fs_lock -> ata lock, one direction only. */
 
 /* ---- geometry (FS-relative 4K blocks; block b = 8 LBAs) ---- */
 #define TFS_BLOCK        4096u
@@ -783,10 +807,25 @@ static bool put_ex(const char *path, const void *data, uint32_t len,
 }
 
 bool tfsd_put(const char *path, const void *data, uint32_t len) {
+    spin_lock(&fs_lock);
+    bool r = tfsd_put_impl(path, data, len);
+    spin_unlock(&fs_lock);
+    return r;
+}
+
+static bool tfsd_put_impl(const char *path, const void *data, uint32_t len) {
     return put_ex(path, data, len, true);
 }
 
 bool tfsd_get(const char *path, void *buf, uint32_t buflen,
+              uint32_t *len_out) {
+    spin_lock(&fs_lock);
+    bool r = tfsd_get_impl(path, buf, buflen, len_out);
+    spin_unlock(&fs_lock);
+    return r;
+}
+
+static bool tfsd_get_impl(const char *path, void *buf, uint32_t buflen,
               uint32_t *len_out) {
     if (len_out)
         *len_out = 0;
@@ -830,6 +869,13 @@ bool tfsd_get(const char *path, void *buf, uint32_t buflen,
 }
 
 bool tfsd_stat(const char *path, uint32_t *size, bool *is_dir) {
+    spin_lock(&fs_lock);
+    bool r = tfsd_stat_impl(path, size, is_dir);
+    spin_unlock(&fs_lock);
+    return r;
+}
+
+static bool tfsd_stat_impl(const char *path, uint32_t *size, bool *is_dir) {
     if (!mounted || !size || !is_dir)
         return false;
     uint32_t ino;
@@ -841,15 +887,29 @@ bool tfsd_stat(const char *path, uint32_t *size, bool *is_dir) {
 }
 
 bool tfsd_size(const char *path, uint32_t *len_out) {
+    spin_lock(&fs_lock);
+    bool r = tfsd_size_impl(path, len_out);
+    spin_unlock(&fs_lock);
+    return r;
+}
+
+static bool tfsd_size_impl(const char *path, uint32_t *len_out) {
     uint32_t sz;
     bool dir;
-    if (!tfsd_stat(path, &sz, &dir) || dir)
+    if (!tfsd_stat_impl(path, &sz, &dir) || dir)
         return false;
     *len_out = sz;
     return true;
 }
 
 bool tfsd_delete(const char *path) {
+    spin_lock(&fs_lock);
+    bool r = tfsd_delete_impl(path);
+    spin_unlock(&fs_lock);
+    return r;
+}
+
+static bool tfsd_delete_impl(const char *path) {
     if (!mounted)
         return false;
     uint32_t parent;
@@ -880,6 +940,13 @@ bool tfsd_delete(const char *path) {
 }
 
 bool tfsd_mkdir(const char *path) {
+    spin_lock(&fs_lock);
+    bool r = tfsd_mkdir_impl(path);
+    spin_unlock(&fs_lock);
+    return r;
+}
+
+static bool tfsd_mkdir_impl(const char *path) {
     if (!mounted)
         return false;
     uint32_t parent;
@@ -913,6 +980,13 @@ bool tfsd_mkdir(const char *path) {
 }
 
 bool tfsd_rmdir(const char *path) {
+    spin_lock(&fs_lock);
+    bool r = tfsd_rmdir_impl(path);
+    spin_unlock(&fs_lock);
+    return r;
+}
+
+static bool tfsd_rmdir_impl(const char *path) {
     if (!mounted)
         return false;
     uint32_t parent;
@@ -954,6 +1028,14 @@ unsigned tfsd_dir_entries(const char *path) {
 }
 
 bool tfsd_list(const char *path, tfsd_ent_t *out, unsigned max,
+                unsigned *count_out) {
+    spin_lock(&fs_lock);
+    bool r = tfsd_list_impl(path, out, max, count_out);
+    spin_unlock(&fs_lock);
+    return r;
+}
+
+static bool tfsd_list_impl(const char *path, tfsd_ent_t *out, unsigned max,
                unsigned *n_out) {
     if (n_out)
         *n_out = 0;
@@ -989,6 +1071,13 @@ bool tfsd_list(const char *path, tfsd_ent_t *out, unsigned max,
 }
 
 uint32_t tfsd_used_bytes(void) {
+    spin_lock(&fs_lock);
+    uint32_t r = tfsd_used_bytes_impl();
+    spin_unlock(&fs_lock);
+    return r;
+}
+
+static uint32_t tfsd_used_bytes_impl(void) {
     uint32_t sum = 0;
     for (uint32_t i = 0; i < TFS_INODES; i++)
         if (icache[i].used && icache[i].mode == TFS_MODE_REG)
@@ -1104,6 +1193,13 @@ bool tfsd_mount(void) {
 }
 
 bool tfsd_remount(void) {
+    spin_lock(&fs_lock);
+    bool r = tfsd_remount_impl();
+    spin_unlock(&fs_lock);
+    return r;
+}
+
+static bool tfsd_remount_impl(void) {
     mounted = false;
     fresh = false;
     return tfsd_mount();
@@ -1111,6 +1207,14 @@ bool tfsd_remount(void) {
 
 /* ---- bring-up helpers ---- */
 bool tfsd_debug_crash_put(const char *path, const void *data,
+                          uint32_t len) {
+    spin_lock(&fs_lock);
+    bool r = tfsd_debug_crash_put_impl(path, data, len);
+    spin_unlock(&fs_lock);
+    return r;
+}
+
+static bool tfsd_debug_crash_put_impl(const char *path, const void *data,
                           uint32_t len) {
     if (!put_ex(path, data, len, false))
         return false;
@@ -1121,6 +1225,13 @@ bool tfsd_debug_crash_put(const char *path, const void *data,
 }
 
 bool tfsd_debug_corrupt_inode(const char *path) {
+    spin_lock(&fs_lock);
+    bool r = tfsd_debug_corrupt_inode_impl(path);
+    spin_unlock(&fs_lock);
+    return r;
+}
+
+static bool tfsd_debug_corrupt_inode_impl(const char *path) {
     if (!mounted)
         return false;
     uint32_t ino;

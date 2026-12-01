@@ -6,6 +6,7 @@
 #define TAVRIX_PAGE_H
 
 #include <stdint.h>
+#include "../cpu/spinlock.h"
 #include <stdbool.h>
 
 #define PAGE_PRESENT 0x001u
@@ -46,5 +47,9 @@ bool     page_map_into(uint64_t root_phys, uint64_t vaddr, uint64_t paddr,
 /* load a page-table root into CR3 */
 void page_switch_pml4(uint64_t pml4_phys);
 uint64_t page_current_pml4(void);
+
+/* BUG-024: global copy-window scratch slot; hold this (irq-off) while
+ * mapping/copying through PAGE_COPY_VA */
+extern spinlock_t page_window_lock;
 
 #endif /* TAVRIX_PAGE_H */

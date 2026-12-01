@@ -4,6 +4,16 @@
  * are permanently reserved.
  */
 #include "pmm.h"
+#include "../cpu/spinlock.h"
+
+static spinlock_t pmm_lock;
+
+/* BUG-025: the frame bitmap, free counter and cursor are shared state;
+ * without a lock two concurrent allocators (fork copy loop, uload
+ * spawn, AP bring-up) could both claim the SAME frame - a page-table
+ * frame then aliases a live kernel stack and the machine corrupts in
+ * impossible-to-triage ways (rsp inside the recursive map, garbage
+ * ds/es with page-table VA values). */
 #include "kernel/string.h"
 #include "kprintf.h"
 
@@ -74,7 +84,7 @@ void pmm_init(const bootinfo_memmap_t *map, uint32_t count,
     inited = true;
 }
 
-uint64_t pmm_alloc(void) {
+static uint64_t pmm_alloc_impl(void) {
     if (!inited || free_frames == 0)
         return 0;
     for (uint64_t i = 0; i < total_frames; i++) {
@@ -108,7 +118,7 @@ uint64_t pmm_alloc_n(uint32_t n) {
     return 0;
 }
 
-void pmm_free(uint64_t frame_phys) {
+static void pmm_free_impl(uint64_t frame_phys) {
     if (!inited)
         return;
     uint64_t f = frame_phys / PMM_FRAME_SIZE;
@@ -120,6 +130,23 @@ void pmm_free(uint64_t frame_phys) {
         bit_clear(f);
         free_frames++;
     }
+}
+
+uint64_t pmm_alloc(void) {
+    if (!inited)
+        return 0;
+    uint64_t fl = spin_lock_irqsave(&pmm_lock);
+    uint64_t r = pmm_alloc_impl();
+    spin_unlock_irqrestore(&pmm_lock, fl);
+    return r;
+}
+
+void pmm_free(uint64_t frame_phys) {
+    if (!inited)
+        return;
+    uint64_t fl = spin_lock_irqsave(&pmm_lock);
+    pmm_free_impl(frame_phys);
+    spin_unlock_irqrestore(&pmm_lock, fl);
 }
 
 bool pmm_reserve(uint64_t frame_phys) {

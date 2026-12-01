@@ -54,6 +54,7 @@ static spinlock_t rq_lock = SPINLOCK_INIT;
 static tcb_t    *g_current[SCHED_CPU_MAX];   /* per-CPU running task */
 static tcb_t    *g_last_out[SCHED_CPU_MAX];  /* task this core displaced */
 static tcb_t    *idle_tcb[SCHED_CPU_MAX];    /* one idle task per CPU   */
+static uint64_t g_busy_ticks[SCHED_CPU_MAX]; /* per-core non-idle service */
 static tcb_t    *main_tcb;                   /* boot context, at start  */
 static uint64_t  preempts, yields;
 
@@ -117,10 +118,14 @@ void sched_add(tcb_t *t) {
         return;
     bool kick = false;
     uint64_t fl = spin_lock_irqsave(&rq_lock);
-    if (t->state != THREAD_CREATED && t->state != THREAD_SLEEPING &&
-        t->state != THREAD_SWITCHING) {
+    /* BUG-029: THREAD_SWITCHING must NOT be insertable. A switching task
+       is exclusively owned by its own sched_finish_switch() adoption;
+       letting a racing wake enqueue it here produced two queue entries
+       for one TCB -> two cores switching the same ksp -> corrupt
+       contexts (rip=0x3). READY/RUNNING/DEAD are not insertable either. */
+    if (t->state != THREAD_CREATED && t->state != THREAD_SLEEPING) {
         spin_unlock_irqrestore(&rq_lock, fl);
-        return;                    /* READY/RUNNING/DEAD: not insertable */
+        return;                    /* SWITCHING/READY/RUNNING/DEAD: not insertable */
     }
     /* fresh tasks must not monopolize: seed at the served frontier */
     if (rq_head && t->vruntime < rq_head->vruntime)
@@ -159,9 +164,14 @@ static void charge(tcb_t *t, uint64_t delta_ticks) {
  * trampoline) must call sched_finish_switch() to release the inherited
  * lock and requeue the task this core displaced - its ksp is guaranteed
  * saved by then, so it becomes pickable safely. */
-static void schedule(void) {
-    uint32_t cpu = cpu_idx();
-    uint64_t fl = spin_lock_irqsave(&rq_lock);
+/* BUG-028: one pin-respecting pick for BOTH schedule() and
+   schedule_dead(). schedule_dead used to pop the head blind, so an AP
+   (whose trampoline GDT carries no TSS) could adopt a BSP-pinned
+   ring-3 task right after joining mid-tests: sched_switch_as installed
+   the task's user AS on the AP and gdt_set_kernel_stack scribbled on a
+   TSS-less GDT - the next kernel entry jumped into garbage (rip=0x3,
+   cs=8, IF=0, cr3=<fork parent's AS>). Caller holds rq_lock. */
+static tcb_t *rq_pick_for(uint32_t cpu) {
     tcb_t *next = 0;
     tcb_t *pinned = 0, *pin_tail = 0;
     tcb_t *cand;
@@ -179,8 +189,24 @@ static void schedule(void) {
         next = cand;
         break;
     }
-    for (cand = pinned; cand; cand = cand->rq_next)
+    /* BUG-026: rq_insert overwrites cand->rq_next, so the stash link
+       must be read BEFORE re-inserting - the old loop read the chain
+       through the clobbered field and silently orphaned every stashed
+       task after the first (READY, owned by no queue, never runs
+       again: the shell never ate its injected line, a fork parent
+       never exited). */
+    for (cand = pinned; cand; ) {
+        tcb_t *stash_next = cand->rq_next;   /* stash link, pre-clobber */
         rq_insert(cand);               /* back into the queue, still READY */
+        cand = stash_next;
+    }
+    return next;
+}
+
+static void schedule(void) {
+    uint32_t cpu = cpu_idx();
+    uint64_t fl = spin_lock_irqsave(&rq_lock);
+    tcb_t *next = rq_pick_for(cpu);
     if (!next) {
         /* legitimate under SMP: every idle task is running on its own CPU
            and nothing is ready (the tick's preempt check can race into
@@ -236,10 +262,13 @@ void sched_finish_switch(void) {
 }
 
 void sched_tick(void) {
-    tcb_t *cur = g_current[cpu_idx()];
+    uint32_t myc = cpu_idx();
+    tcb_t *cur = g_current[myc];
     if (!cur)
         return;
     charge(cur, 1);
+    if (cur != idle_tcb[myc])
+        g_busy_ticks[myc]++;       /* per-core busy accounting (owner-only) */
 
     /* wake expired sleepers (single owner scan, N is tiny) */
     for (tcb_t *t = g_thread_list; t; t = t->sl_next)
@@ -269,10 +298,25 @@ void sched_ap_enter(void) {
     g_current[cpu] = 0;
     g_last_out[cpu] = 0;
     kprintf("[sched] cpu %u joined the scheduler\n", cpu);
-    schedule();
+    /* BUG-030 companion: with per-AP TSS the AP adopts ring-3 tasks for
+       real. schedule() may still return with nothing runnable - park
+       instead of spinning hot or falling back into the caller's park
+       loop (which would re-run this hook on every tick IPI). */
+    for (;;) {
+        if (!sched_runnable()) {
+            sti();
+            hlt();
+            continue;
+        }
+        schedule();
+    }
 }
 
 static volatile uint32_t ipi_per_cpu[SCHED_CPU_MAX];   /* diagnostic */
+
+uint32_t sched_busy_ticks(uint32_t cpu) {
+    return cpu < SCHED_CPU_MAX ? (uint32_t)g_busy_ticks[cpu] : 0;
+}
 
 uint32_t sched_ipi_count(uint32_t cpu) {
     return cpu < SCHED_CPU_MAX
@@ -309,9 +353,9 @@ static void schedule_dead(void) {
     uint64_t fl = spin_lock_irqsave(&rq_lock);   /* cli is the point; the
                                                     incoming releases */
     (void)fl;
-    tcb_t *next = rq_pop_head();
+    tcb_t *next = rq_pick_for(cpu);
     if (!next)
-        kernel_panic("scheduler: empty run queue at exit");
+        kernel_panic("scheduler: no runnable task at exit");
     tcb_t *prev = g_current[cpu];
     g_current[cpu] = next;
     g_last_out[cpu] = 0;            /* dead task: nothing to adopt */
@@ -322,6 +366,39 @@ static void schedule_dead(void) {
     sched_finish_switch();          /* never reached (this task is DEAD) */
     for (;;)
         ;
+}
+
+/* BUG-029: block the current task atomically. thread_sleep_ms used to
+ * set SLEEPING WITHOUT the run-queue lock: a tick on another core could
+ * see SLEEPING with wake_at already expired and enqueue this task while
+ * it was still running here and its ksp was not yet saved. Two cores
+ * then ran the same TCB, concurrently saving/loading one ksp - the
+ * saved context came back as garbage (rip=0x3, cs=8, IF=0, cr3=<fork
+ * parent's AS>: the waitpid pollers sleep every 5 ms and were the
+ * most exposed). State mark, pick and stack handoff now happen under
+ * one rq_lock hold, so no wake can slip in before the ksp is stored. */
+void sched_sleep_blocked(uint32_t ms) {
+    uint32_t cpu = cpu_idx();
+    tcb_t *t = g_current[cpu];
+    if (!t)
+        return;
+    uint64_t fl = spin_lock_irqsave(&rq_lock);
+    t->wake_at = timer_ms() + ms;
+    t->state = THREAD_SLEEPING;
+    tcb_t *next = rq_pick_for(cpu);
+    if (!next || next == t) {
+        /* nothing else runnable: keep the CPU; the caller's poll loop
+           re-checks its condition, so an un-slept pass is harmless */
+        t->state = THREAD_RUNNING;
+        spin_unlock_irqrestore(&rq_lock, fl);
+        return;
+    }
+    g_current[cpu] = next;
+    g_last_out[cpu] = 0;            /* sleeping task is never adopted */
+    next->state = THREAD_RUNNING;
+    sched_switch_as(next);          /* private AS for user tasks */
+    switch_ctx(&t->ksp, next->ksp); /* rq_lock held; ksp saved atomically */
+    sched_finish_switch();          /* releases the inherited lock, IF=1 */
 }
 
 void sched_die(void) { schedule_dead(); }

@@ -44,4 +44,17 @@ static inline void spin_unlock_irqrestore(spinlock_t *l, uint64_t flags) {
         sti();
 }
 
+/* plain interrupt disabling without a lock: for short critical
+ * sections that touch CR3 or other per-cpu CPU state (BUG-022) */
+static inline uint64_t irq_save(void) {
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
+    return flags;
+}
+
+static inline void irq_restore(uint64_t flags) {
+    if (flags & (1ull << 9))          /* IF bit of the saved RFLAGS */
+        sti();
+}
+
 #endif /* TAVRIX_CPU_SPINLOCK_H */

@@ -11,6 +11,7 @@
 #include "cpu/cpu.h"
 #include "apic/apic.h"
 #include "smp/smp.h"
+#include "video/video.h"
 #include "io/io.h"
 #include "io/mouse.h"
 #include "fs/ramfs.h"
@@ -388,6 +389,7 @@ static void test_drivers(void) {
             pci_n++;
     ok = ok && pci_n >= 3;               /* bridge + isa + ide on i440fx */
     test_report("drivers: pci scan + devtree + block passthrough", ok);
+    test_report("gem video: dispi probe + mode + pixel", video_selftest());
 }
 
 static void test_usermode(void) {
@@ -639,6 +641,14 @@ static void ipc_sender(void *arg) {
     thread_exit();
 }
 
+static volatile uint64_t spin_deadline;  /* ms when the spin window closes */
+static void spin_thread(void *arg) {
+    (void)arg;
+    while (timer_ms() < spin_deadline)
+        cpu_relax();                       /* pure busy work, never sleeps */
+    thread_exit();
+}
+
 void tests_launch(void) {
     static const int nices[3] = { -5, 0, 5 };
     for (int i = 0; i < 3; i++) {
@@ -734,6 +744,42 @@ void tests_finish(void) {
     ps_ok = ps_ok && process_get(p ? p->id : 0) == p &&
             session_get(s ? s->id : 0) == s && group_get(g ? g->id : 0) == g;
     test_report("process/session/group tables", ps_ok);
+
+    /* SMP parallel distribution: four spinners, one measurement window.
+       Every spinner must receive service; on multi-core the window must
+       show real work on at least two cores. BUG-030 made ring-3 safe on
+       APs - this test proves the run queue actually feeds them. */
+    {
+        uint32_t ncpu = smp_cpu_count();
+        if (ncpu > 1)
+            thread_sleep_ms(300);          /* grace for APs to join */
+        uint64_t busy_before[4] = {0, 0, 0, 0};
+        for (uint32_t c = 0; c < ncpu && c < 4; c++)
+            busy_before[c] = sched_busy_ticks(c);
+        spin_deadline = timer_ms() + 450;
+        tcb_t *spin_tcb[4] = {0, 0, 0, 0};
+        for (int i = 0; i < 4; i++) {
+            spin_tcb[i] = thread_create("spin", spin_thread, 0, 0);
+            thread_launch(spin_tcb[i]);
+        }
+        uint64_t dl = timer_ms() + 5000;
+        while (timer_ms() < spin_deadline + 200 && timer_ms() < dl)
+            thread_sleep_ms(20);
+        uint32_t served = 0, busy_cores = 0;
+        for (int i = 0; i < 4; i++)
+            if (spin_tcb[i] && spin_tcb[i]->cpu_time > 0)
+                served++;
+        for (uint32_t c = 0; c < ncpu && c < 4; c++)
+            if (sched_busy_ticks(c) - busy_before[c] > 25)
+                busy_cores++;
+        kprintf("[diag] busy ticks: ");
+        for (uint32_t c = 0; c < ncpu && c < 4; c++)
+            kprintf("c%u=%llu ", c,
+                    (unsigned long long)(sched_busy_ticks(c) - busy_before[c]));
+        kprintf("(spinners served %u/4)\n", served);
+        bool smp_ok = served == 4 && busy_cores >= (ncpu > 1 ? 2u : 1u);
+        test_report("smp parallel distribution", smp_ok);
+    }
     process_dump();
     thread_dump();
     ipc_track_dump();

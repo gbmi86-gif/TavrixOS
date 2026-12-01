@@ -11,7 +11,8 @@
 #define GDT_USER_DATA   0x20
 #define GDT_TSS         0x28
 
-void gdt_init(void);                 /* build, load, reload segments, TSS */
+void gdt_init(void);                 /* BSP: cpu 0 */
+void gdt_init_cpu(uint32_t cpu);     /* BUG-030: per-CPU GDT+TSS, runs ON that core */
 void gdt_set_kernel_stack(uint64_t rsp0); /* per-task ring3 entry stack  */
 extern void gdt_load(const void *gdtr);   /* arch/x86-64/gdt.asm */
 extern void tss_load(uint16_t sel);

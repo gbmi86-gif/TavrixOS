@@ -27,11 +27,17 @@ static bool rtc_updating(void) {
 static uint8_t bcd(uint8_t v) { return (uint8_t)((v & 0x0F) + (v >> 4) * 10); }
 
 bool time_read_rtc(rtc_time_t *out) {
-    /* wait for the update cycle to finish, then read twice until stable */
-    while (rtc_updating())
+    /* BUG-031: the UIP wait AND the read-twice-until-stable loop were
+     * unbounded. Under slow emulation (TCG) every 12-register read pass
+     * can straddle a virtual second boundary, so memcmp never matches
+     * and the retry spins forever - the Gem refresh thread hung there
+     * after its first tick. Bound BOTH loops: the UIP wait gets a spin
+     * budget, the stability retry gets 8 passes and then accepts the
+     * last read (a 1s RTC skew beats an infinite loop). */
+    for (volatile uint32_t g = 0; rtc_updating() && g < 400000u; g++)
         ;
     rtc_time_t a, b;
-    do {
+    for (int tries = 0; tries < 8; tries++) {
         a.second  = cmos_read(0x00);
         a.minute  = cmos_read(0x02);
         a.hour    = cmos_read(0x04);
@@ -44,10 +50,9 @@ bool time_read_rtc(rtc_time_t *out) {
         b.day     = cmos_read(0x07);
         b.month   = cmos_read(0x08);
         b.year    = cmos_read(0x09);
-        if (memcmp(&a, &b, sizeof(a)) != 0)
-            continue;
-        break;
-    } while (1);
+        if (memcmp(&a, &b, sizeof(a)) == 0)
+            break;
+    }
 
     uint8_t regb = cmos_read(0x0B);
     if (!(regb & 0x04)) {                    /* BCD mode */
