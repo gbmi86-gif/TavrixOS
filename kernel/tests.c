@@ -18,6 +18,7 @@
 #include "fs/ata.h"
 #include "fs/tfsd.h"
 #include "drivers/driver.h"
+#include "drivers/sata_ahci.h"
 #include "user/uload.h"
 #include "user/syscall.h"
 #include "../fs/tfsd.h"
@@ -30,6 +31,8 @@
 #include "memory/slab.h"
 #include "time/time.h"
 #include "time/timer.h"
+#include "time/hpet.h"
+#include "time/pit.h"
 #include "threads/threads.h"
 #include "scheduler/scheduler.h"
 #include "process/process.h"
@@ -207,6 +210,71 @@ static void test_time_cpu(void) {
     const cpu_info_t *ci = cpu_info();
     ok = ci->vendor[0] && ci->cores >= 1;   /* identity, not feature flags */
     test_report("cpu cpuid identification", ok);
+}
+
+static void test_timer_subsys(void) {
+    /* HPET (new, adopted from the prototype driver set) must tick
+       monotonically at its advertised rate. The PIT ch0 leg is printed
+       for information only: under TCG, a guest spinning on port IO
+       starves QEMU's virtual clock and the i8254 counter reads frozen
+       (both with and without the latch command - measured), so a gate
+       here would test the emulator, not the kernel. On real silicon
+       the same numbers make a true cross-check. */
+    if (!hpet_ok()) {
+        test_skip("timer hpet subsystem", "no ACPI HPET table");
+        return;
+    }
+    bool ok = hpet_ok();
+    uint64_t a = hpet_ns();
+    ok = ok && hpet_ns() > a;             /* monotonic counter          */
+
+    ok = ok && !pit_wait_ms(0);           /* API sanity: caps enforced  */
+    ok = ok && !pit_wait_ms(1001);
+    ok = ok && pit_count_now() < 65536;   /* a plausible ch0 count      */
+
+    uint64_t t0 = hpet_ns();              /* 3 ms window, HPET-bounded  */
+    uint32_t prev = pit_count_now();
+    uint64_t acc = 0;
+    while (hpet_ns() - t0 < 3000000ull) {
+        uint32_t cur = pit_count_now();
+        acc += pit_ticks_between(prev, cur);
+        prev = cur;
+    }
+    uint64_t win = hpet_ns() - t0;
+    uint64_t expect = win * 1193182ull / 1000000000ull;
+    kprintf("[test] hpet window %llu ns -> pit %llu ticks "
+            "(expected ~%llu, TCG may freeze the i8254)\n",
+            (unsigned long long)win, (unsigned long long)acc,
+            (unsigned long long)expect);
+    test_report("timer hpet monotonic + api sanity", ok);
+}
+
+static void test_storage_ahci(void) {
+    /* the AHCI DMA path must agree with the legacy ATA PIO path over
+       the same LBAs (the AHCI test disk is a copy of the boot disk),
+       plus a write/read-back/restore roundtrip at a scratch LBA.
+       Without an AHCI controller on the bus this is a SKIP, exactly
+       like the smp test without a LAPIC. */
+    if (!ahci_active()) {
+        test_skip("storage ahci dma vs ata pio", "no AHCI disk on bus");
+        return;
+    }
+    static uint8_t pio[2048], dma[2048], orig[2048];
+    bool ok = ata_read_sectors(0, 4, pio);
+    ok = ok && ahci_read_sectors(0, 4, dma);
+    ok = ok && memcmp(pio, dma, sizeof(pio)) == 0;
+
+    ok = ok && ahci_read_sectors(8, 4, orig);
+    for (int i = 0; i < 2048; i++)
+        dma[i] = (uint8_t)(i * 37 + 0x5A);
+    ok = ok && ahci_write_sectors(8, 4, dma);
+    ok = ok && ahci_read_sectors(8, 4, pio);
+    ok = ok && memcmp(pio, dma, sizeof(pio)) == 0;
+    ok = ok && ahci_write_sectors(8, 4, orig);   /* restore */
+
+    kprintf("[test] ahci dma == ata pio over LBA0-3, "
+            "write/readback/restore at LBA8\n");
+    test_report("storage ahci dma path + writeback", ok);
 }
 
 static void test_smp(void) {
@@ -535,10 +603,12 @@ void tests_run_pre_sched(void) {
     test_slab();
     test_crypto();
     test_time_cpu();
+    test_timer_subsys();
     test_mouse_parse();
     test_ramfs();
     test_tfsd();
     test_drivers();
+    test_storage_ahci();
     test_smp();
 }
 

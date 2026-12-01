@@ -37,6 +37,10 @@ static spinlock_t table_lock = SPINLOCK_INIT;   /* timer table shared   */
 static void (*tick_handler)(void);
 static bool timer_ready;
 
+uint32_t timer_pit_divisor(void) {
+    return PIT_BASE / TIMER_FREQ_HZ;         /* matches the programmed ch0 */
+}
+
 uint32_t timer_irq0_count(uint32_t cpu) {
     return cpu < 16 ? __atomic_load_n(&irq0_per_cpu[cpu], __ATOMIC_RELAXED) : 0;
 }

@@ -11,6 +11,7 @@
  * back to the text dashboard.
  */
 #include "gem.h"
+#include "../kernel/power/power.h"
 #include "../video/video.h"
 #include "../io/io.h"
 #include "../io/mouse.h"
@@ -51,18 +52,65 @@ static bool gem_mouse_listener_set;
 #define BTN_H 24
 #define BTN_Y()  (video_height() - 36 + 6)
 
-/* ---- windows ---- */
+/* ---- windows ----
+ * z-order follows the gui prototype's window-manager pattern: every
+ * open window has a z rank, clicks raise the window under the tip to
+ * ++z_top, and the desktop paints them lowest-z first (ties keep the
+ * creation order). */
 enum { WIN_SHELL, WIN_TESTS, WIN_ABOUT, WIN_COUNT };
 typedef struct {
     bool     open;
     uint32_t x, y, w, h;
+    uint32_t z;
     const char *title;
 } gwin_t;
 static gwin_t wins[WIN_COUNT] = {
-    { false, 300, 170, 480, 360, "Gem shell"          },
-    { false, 330, 210, 430, 290, "Self test results"  },
-    { false, 350, 240, 400, 250, "About TavrixOS"     },
+    { false, 300, 170, 480, 360, 0, "Gem shell"          },
+    { false, 330, 210, 430, 290, 0, "Self test results"  },
+    { false, 350, 240, 400, 250, 0, "About TavrixOS"     },
 };
+static uint32_t z_top = 1;                 /* any z < 1 can be raised   */
+
+/* stable draw order of the open windows, lowest z first */
+static int win_draw_order(int out[WIN_COUNT]) {
+    int n = 0;
+    for (int i = 0; i < WIN_COUNT; i++)
+        if (wins[i].open)
+            out[n++] = i;
+    for (int a = 1; a < n; a++) {          /* insertion sort by z       */
+        int w = out[a], b = a - 1;
+        while (b >= 0 && wins[out[b]].z > wins[w].z)
+            out[b + 1] = out[b], b--;
+        out[b + 1] = w;
+    }
+    return n;
+}
+
+/* topmost open window whose rect covers a screen point (-1 = none) */
+static int win_topmost_at(uint32_t cx, uint32_t cy) {
+    int best = -1;
+    for (int i = 0; i < WIN_COUNT; i++) {
+        const gwin_t *g = &wins[i];
+        if (!g->open)
+            continue;
+        if (cx >= g->x && cx < g->x + g->w &&
+            cy >= g->y && cy < g->y + g->h)
+            if (best < 0 || wins[i].z > wins[best].z ||
+                (wins[i].z == wins[best].z && i > best))
+                best = i;
+    }
+    return best;
+}
+
+/* taskbar toggle: opening a window brings it to the top */
+static void gem_desktop_repaint(void);     /* defined below             */
+static void win_toggle(int i) {
+    gwin_t *g = &wins[i];
+    g->open = !g->open;
+    if (g->open)
+        g->z = ++z_top;
+    gem_desktop_repaint();
+}
 
 /* ---- window dragging (title-bar grab) ----
  * The press edge routes through gem_press: a grab on an open window's
@@ -73,6 +121,23 @@ static gwin_t wins[WIN_COUNT] = {
 static bool dragging;
 static int  drag_win;
 static uint32_t drag_offx, drag_offy;
+
+/* BUG-035: a dragged window can sit on top of the live lines (top-bar
+ * status, welcome stats). Painting them blindly would bleed the text
+ * over the window - the full repaint path already handles occlusion,
+ * but the per-second redraws must skip any line whose rect is (even
+ * partly) covered by an open window. */
+static bool win_over(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    for (int i = 0; i < WIN_COUNT; i++) {
+        const gwin_t *g = &wins[i];
+        if (!g->open)
+            continue;
+        if (x < g->x + g->w && g->x < x + w &&
+            y < g->y + g->h && g->y < y + h)
+            return true;
+    }
+    return false;
+}
 
 /* ---- shell state (SPSC: main thread produces keys, gem thread eats) */
 #define SH_LINES 10                 /* output ring                   */
@@ -262,7 +327,10 @@ static void top_line(char *line, size_t n) {
 static void redraw_top(void) {
     char line[96];
     top_line(line, sizeof(line));
-    gfx_rect(r_top_x - 4, r_top_y - 3, gfx_text_w(line) + 8, 22, col_bar_bg);
+    uint32_t w = gfx_text_w(line);
+    if (win_over(r_top_x - 4, r_top_y - 3, w + 8, 22))
+        return;                        /* occluded: don't bleed        */
+    gfx_rect(r_top_x - 4, r_top_y - 3, w + 8, 22, col_bar_bg);
     gfx_text(r_top_x, r_top_y, line, col_bar_fg);
 }
 
@@ -277,6 +345,8 @@ static void redraw_stats(void) {
                  " c%u=%u", c, sched_busy_ticks(c));
     ksprintf(line + strlen(line), sizeof(line) - strlen(line),
              " - tests %d/%d", pw, fw);
+    if (win_over(r_stats_x - 2, r_stats_y - 2, 440, 20))
+        return;                        /* occluded: don't bleed        */
     gfx_rect(r_stats_x - 2, r_stats_y - 2, 440, 20, col_win_bg);
     gfx_text(r_stats_x, r_stats_y, line, col_accent);
 }
@@ -311,7 +381,8 @@ static void sh_exec(const char *cmd) {
     ksprintf(buf, sizeof(buf), "gem> %s", cmd);
     sh_push(buf);
     if (!strcmp(cmd, "help")) {
-        sh_push("commands: help uptime verdict mem theme clear exit");
+        sh_push("commands: help uptime verdict mem theme clear "
+                "reboot shutdown halt exit");
     } else if (!strcmp(cmd, "uptime")) {
         fmt_uptime(buf, sizeof(buf));
         sh_push(buf);
@@ -337,6 +408,15 @@ static void sh_exec(const char *cmd) {
     } else if (!strcmp(cmd, "exit")) {
         wins[WIN_SHELL].open = false;
         gem_desktop_repaint();
+    } else if (!strcmp(cmd, "reboot")) {
+        sh_push("rebooting - FACP reset -> 0xCF9 -> 8042...");
+        power_reboot();                    /* never returns             */
+    } else if (!strcmp(cmd, "shutdown") || !strcmp(cmd, "poweroff")) {
+        sh_push("shutting down - ACPI S5...");
+        power_shutdown();                  /* never returns             */
+    } else if (!strcmp(cmd, "halt")) {
+        sh_push("halted - power cycle to resume");
+        power_halt();                      /* never returns             */
     } else {
         ksprintf(buf, sizeof(buf), "unknown: %s - try help", cmd);
         sh_push(buf);
@@ -470,9 +550,9 @@ static void gem_desktop_repaint(void) {
     window(nx, ny, nw, nh, "Gem notes");
     gfx_text(nx + 16, ny + 40, "BUG-034 fixed: PS/2 rate 10 -> 200 Hz.",
              col_text);
-    gfx_text(nx + 16, ny + 62, "Windows drag by their title bar.",
+    gfx_text(nx + 16, ny + 62, "Windows drag + raise (z-order).",
              col_text);
-    gfx_text(nx + 16, ny + 84, "v2: clicks + shell window inside Gem.",
+    gfx_text(nx + 16, ny + 84, "shell: reboot shutdown halt live now.",
              col_dim);
 
     /* taskbar */
@@ -499,10 +579,18 @@ static void gem_desktop_repaint(void) {
     r_up_y = ty + 10;
     gfx_text(r_up_x, r_up_y, ub, col_dim);
 
-    /* open windows (on top of everything but the cursor) */
-    if (wins[WIN_SHELL].open) draw_shell();
-    if (wins[WIN_TESTS].open) draw_tests();
-    if (wins[WIN_ABOUT].open) draw_about();
+    /* open windows, lowest z first (raised windows draw on top) */
+    {
+        int order[WIN_COUNT];
+        int n = win_draw_order(order);
+        for (int k = 0; k < n; k++) {
+            switch (order[k]) {
+            case WIN_SHELL: draw_shell(); break;
+            case WIN_TESTS: draw_tests(); break;
+            case WIN_ABOUT: draw_about(); break;
+            }
+        }
+    }
 
     cursor_paint();
 }
@@ -517,45 +605,50 @@ static void gem_click(uint32_t cx, uint32_t cy) {
             acted = true;
             kprintf("[gem] theme -> %d\n", theme);
         } else if (cx >= 120 && cx < 208) {
-            wins[WIN_SHELL].open = !wins[WIN_SHELL].open;
+            win_toggle(WIN_SHELL);
             acted = true;
         } else if (cx >= 216 && cx < 304) {
-            wins[WIN_TESTS].open = !wins[WIN_TESTS].open;
+            win_toggle(WIN_TESTS);
             acted = true;
         } else if (cx >= 312 && cx < 400) {
-            wins[WIN_ABOUT].open = !wins[WIN_ABOUT].open;
+            win_toggle(WIN_ABOUT);
             acted = true;
         }
     } else {
-        for (int i = 0; i < WIN_COUNT; i++)
-            if (wins[i].open && hit_x_button(&wins[i], cx, cy)) {
-                wins[i].open = false;
-                acted = true;
-                kprintf("[gem] window %d closed\n", i);
-                break;
-            }
+        int hit = win_topmost_at(cx, cy);  /* occlusion-aware X hits    */
+        if (hit >= 0 && hit_x_button(&wins[hit], cx, cy)) {
+            wins[hit].open = false;
+            acted = true;
+            kprintf("[gem] window %d closed\n", hit);
+        }
     }
     if (acted)
         gem_desktop_repaint();
 }
 
 /* press routing (the gem thread and the selftests share this path):
- * a grab on an open window's title strip starts a drag, everything
- * else goes to the click router. Returns true when a drag started. */
+ * the window under the tip is raised first (window-manager pattern),
+ * a grab on its title strip then starts a drag, a body press is only
+ * the raise, and anything else goes to the click router. Returns true
+ * when a drag started. */
 static bool gem_press(uint32_t cx, uint32_t cy) {
-    for (int i = 0; i < WIN_COUNT; i++) {
-        gwin_t *g = &wins[i];
-        if (!g->open)
-            continue;
-        if (cx >= g->x && cx < g->x + g->w &&
-            cy >= g->y && cy < g->y + TITLE_H &&
-            !hit_x_button(g, cx, cy)) {
-            dragging = true;
-            drag_win = i;
-            drag_offx = cx - g->x;
-            drag_offy = cy - g->y;
-            kprintf("[gem] drag start win %d\n", i);
-            return true;
+    int hit = win_topmost_at(cx, cy);
+    if (hit >= 0) {
+        gwin_t *g = &wins[hit];
+        if (!hit_x_button(g, cx, cy)) {    /* X closes, never raises    */
+            if (g->z < z_top) {
+                g->z = ++z_top;            /* bring_window_to_top       */
+                gem_desktop_repaint();
+            }
+            if (cy < g->y + TITLE_H) {
+                dragging = true;
+                drag_win = hit;
+                drag_offx = cx - g->x;
+                drag_offy = cy - g->y;
+                kprintf("[gem] drag start win %d\n", hit);
+                return true;
+            }
+            return false;                  /* body press: raise only    */
         }
     }
     gem_click(cx, cy);
@@ -606,19 +699,18 @@ static void gem_thread(void *arg) {
             if (!wins[WIN_SHELL].open) {
                 bool shortcut = true;
                 if (c == 's')
-                    wins[WIN_SHELL].open = true;
+                    win_toggle(WIN_SHELL); /* open + bring to top       */
                 else if (c == 't')
-                    wins[WIN_TESTS].open = !wins[WIN_TESTS].open;
+                    win_toggle(WIN_TESTS);
                 else if (c == 'a')
-                    wins[WIN_ABOUT].open = !wins[WIN_ABOUT].open;
+                    win_toggle(WIN_ABOUT);
                 else if (c == 'g')
                     theme = (theme + 1) % 3;
                 else
                     shortcut = false;
                 if (shortcut) {
                     kprintf("[gem] key shortcut '%c'\n", c);
-                    gem_desktop_repaint();
-                    continue;
+                    continue;              /* win_toggle repainted      */
                 }
             }
             if (c == '\n' || c == '\r') {
@@ -837,6 +929,29 @@ static bool gem_drag_selftest(void) {
     bool ok = g->x == ox + 120 && g->y == oy + 80;
     g->x = ox;                         /* restore the boot layout     */
     g->y = oy;
+
+    /* z-order regression (window-manager pattern): a body click on the
+     * about window must raise it above everything else. The shell sits
+     * fully over the about window, so it is closed for this check - the
+     * topmost-at rule is exactly what makes an occluded click land on
+     * the cover instead, which the drag phase already exercised. */
+    bool about_was = wins[WIN_ABOUT].open;
+    wins[WIN_ABOUT].open = true;
+    wins[WIN_ABOUT].z = 0;
+    wins[WIN_SHELL].open = false;
+    gem_desktop_repaint();
+    gem_press(wins[WIN_ABOUT].x + 60, wins[WIN_ABOUT].y + 120);
+    if (!ok || wins[WIN_ABOUT].z <= wins[WIN_SHELL].z ||
+        wins[WIN_ABOUT].z != z_top) {
+        wins[WIN_ABOUT].open = about_was;
+        wins[WIN_SHELL].open = was_open;
+        kprintf("[gem] FAIL drag: z-order raise did not happen\n");
+        return false;
+    }
+    wins[WIN_ABOUT].open = about_was;
+    for (int i = 0; i < WIN_COUNT; i++)
+        wins[i].z = 0;                 /* restore the boot z-order     */
+    z_top = 1;
     wins[WIN_SHELL].open = was_open;
     gem_desktop_repaint();             /* final paint must come first */
     cursor_erase();                    /* ...the erase lands after it */
@@ -844,7 +959,7 @@ static bool gem_drag_selftest(void) {
         kprintf("[gem] FAIL drag: window did not follow\n");
         return false;
     }
-    kprintf("[gem] drag selftest ok (window moved +120,+80, "
+    kprintf("[gem] drag selftest ok (window moved +120,+80, z raised, "
             "clicks routed)\n");
     return true;
 }

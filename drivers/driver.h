@@ -83,6 +83,7 @@ void      devmgr_attach(device_t *d, driver_t *drv);
 
 /* ---- buses ---- */
 void pci_scan(void);                     /* pci.c: fills PCI devices  */
+uint32_t pci_conf_read(uint8_t slot, uint8_t func, uint8_t off);
 
 /* ---- block device layer (blkdev.c) ---- */
 typedef struct {

@@ -36,8 +36,28 @@ typedef struct {
     uint32_t iso_count;
 } acpi_madt_info_t;
 
+/* FACP (FADT) - only the fields the power module needs. Offsets are the
+ * ACPI 1.0/2.0 spec ones, verified against QEMU's live tables at boot. */
+typedef struct {
+    bool     facp_found;
+    uint16_t pm1a_evt;                       /* PM1a_EVT_BLK io port     */
+    uint16_t pm1a_cnt;                       /* PM1a_CNT_BLK io port     */
+    uint8_t  pm1_cnt_len;
+    bool     reset_supported;                /* RESET_REG GAS present    */
+    uint16_t reset_port;                     /* RESET_REG (system io)    */
+    uint8_t  reset_val;                      /* RESET_VALUE              */
+} acpi_fadt_info_t;
+
+/* HPET description table - only the first timer block's base address. */
+typedef struct {
+    bool     hpet_found;
+    uint64_t base_paddr;                     /* system memory address    */
+} acpi_hpet_info_t;
+
 bool acpi_init(void);                        /* scan RSDP, walk root, MADT */
 const acpi_madt_info_t *acpi_madt(void);
+const acpi_fadt_info_t *acpi_fadt(void);
+const acpi_hpet_info_t *acpi_hpet(void);
 
 /* ISA IRQ -> GSI translation (MADT Interrupt Source Override table).
  * No override entry = identity map, which is what legacy hardware does. */

@@ -39,6 +39,9 @@ set(TAVRIX_LINK_FLAGS
     -Wl,-T,${CMAKE_SOURCE_DIR}/linker/kernel.ld
     -Wl,--build-id=none
     -Wl,-z,noexecstack
+    # the flat kernel image is one RWX segment by design (it is copied
+    # out of the bootloader wholesale) - keep modern binutils quiet
+    -Wl,--no-warn-rwx-segments
 )
 
 set(KERNEL_SOURCES
@@ -46,6 +49,7 @@ set(KERNEL_SOURCES
     kernel/kprintf.c
     kernel/string.c
     kernel/tests.c
+    kernel/power/power.c
     io/io.c
     io/interrupts.c
     io/mouse.c
@@ -76,6 +80,8 @@ set(KERNEL_SOURCES
     memory/slab.c
     time/time.c
     time/timer.c
+    time/hpet.c
+    time/pit.c
     scheduler/scheduler.c
     threads/threads.c
     process/process.c

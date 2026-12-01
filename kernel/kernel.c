@@ -9,6 +9,8 @@
 #include "cpu/cpu.h"
 #include "gdt/gdt.h"
 #include "idt/idt.h"
+#include "power/power.h"
+#include "time/hpet.h"
 #include "io/interrupts.h"
 #include "io/io.h"
 #include "io/mouse.h"
@@ -127,9 +129,12 @@ void kmain(bootinfo_t *bi_phys) {
     } else {
         kprintf("[acpi] no MADT found - legacy PIC stays in charge\n");
     }
+    power_init();                          /* FACP capabilities log     */
+    power_register_handlers();             /* vector 18 machine check   */
     ui_splash_progress(75, "ACPI tables");
 
     time_init();
+    hpet_init();                           /* high-res counter (if ACPI HPET) */
     {
         rtc_time_t t;
         time_get(&t);
