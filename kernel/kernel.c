@@ -3,6 +3,7 @@
  * pmm -> vmm(+heap) -> slab -> subsystems -> scheduler -> tests.
  */
 #include "kernel.h"
+#include "gem/gem.h"
 #include "kprintf.h"
 #include "string.h"
 #include "cpu/cpu.h"
@@ -207,6 +208,7 @@ void kmain(bootinfo_t *bi_phys) {
        next tick (their park stacks are abandoned there) */
     smp_set_ap_hook(sched_ap_enter);
     sched_start();                         /* park the boot context as main */
+    smp_ipi_broadcast_others();            /* APs join NOW, not at first spawn */
 
     /* main resumes here whenever the fairness queue picks it again */
     tests_finish();                        /* polls tests, prints verdict */
@@ -217,18 +219,42 @@ void kmain(bootinfo_t *bi_phys) {
             kprintf(" %u:%u/%u", c, timer_irq0_count(c), sched_ipi_count(c));
         kprintf("\n");
     }
-    {   /* the desktop dashboard owns the VGA screen from here on */
+    if (gem_start()) {                    /* Gem: graphical desktop v1 */
+        for (;;) {
+            sti();
+            hlt();
+            int ch;
+            while ((ch = kbd_getchar()) >= 0)
+                if (ch == 0x1B) {          /* ESC: back to text UI      */
+                    gem_stop();
+                    int p, f, k;
+                    tests_results(&p, &f, &k);
+                    ui_desktop_show(p, f, k);
+                    timer_add_periodic(1000, ui_desktop_tick, NULL);
+                    timer_add_periodic(16, ui_mouse_tick, NULL);
+                    for (;;) {
+                        sti();
+                        hlt();
+                        int c2;
+                        while ((c2 = kbd_getchar()) >= 0)
+                            ui_desktop_key((char)c2);
+                    }
+                }
+                else
+                    gem_key((char)ch);     /* keys feed the Gem shell   */
+        }
+    } else {                               /* no dispi: text dashboard  */
         int p, f, k;
         tests_results(&p, &f, &k);
         ui_desktop_show(p, f, k);
         timer_add_periodic(1000, ui_desktop_tick, NULL);  /* live clock    */
         timer_add_periodic(16, ui_mouse_tick, NULL);      /* mouse + drag  */
-    }
-    for (;;) {
-        sti();
-        hlt();
-        int ch;
-        while ((ch = kbd_getchar()) >= 0)
-            ui_desktop_key((char)ch);      /* h/s/t desktop commands */
+        for (;;) {
+            sti();
+            hlt();
+            int ch;
+            while ((ch = kbd_getchar()) >= 0)
+                ui_desktop_key((char)ch);  /* h/s/t desktop commands    */
+        }
     }
 }

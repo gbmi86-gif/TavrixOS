@@ -201,14 +201,10 @@ void thread_entry_trampoline_c(void) {
 }
 
 void thread_sleep_ms(uint32_t ms) {
-    tcb_t *t = sched_current();
-    if (!t)
-        return;
-    t->wake_at = timer_ms() + ms;
-    t->state = THREAD_SLEEPING;
-    /* schedule() only re-queues RUNNING threads, so the sleeping task
-     * stays out of the run queue until the tick wakes it */
-    sched_yield();
+    /* BUG-029: the SLEEPING mark must land under the run-queue lock and
+     * hand the CPU off before any tick on another core can observe it;
+     * see sched_sleep_blocked() in scheduler.c. */
+    sched_sleep_blocked(ms);
 }
 
 void thread_exit(void) {

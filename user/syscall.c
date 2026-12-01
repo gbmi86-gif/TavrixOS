@@ -23,6 +23,7 @@
 #include "../time/timer.h"
 #include "../fs/tfsd.h"
 #include "../memory/heap.h"
+#include "../cpu/spinlock.h"
 #include "../kernel/kprintf.h"
 #include "../kernel/string.h"
 
@@ -39,6 +40,7 @@ static struct {
     int  seen;
 } g_exits[EXIT_REG_MAX];
 static int g_exit_count;
+static spinlock_t exitreg_lock;        /* BUG-027: record vs readers */
 
 /* stdin: the ring-3 shell gets whole lines. The kernel terminal
  * routes keys here only while user mode is on (kernel "sh" command,
@@ -131,10 +133,12 @@ static bool copy_user_str(char *dst, uint64_t uptr, uint32_t max) {
 }
 
 static void record_exit(const char *name, long code) {
+    uint64_t fl = spin_lock_irqsave(&exitreg_lock);
     for (int i = 0; i < g_exit_count; i++) {
         if (strncmp(g_exits[i].name, name, THREAD_NAME_MAX) == 0) {
             g_exits[i].code = code;
             g_exits[i].seen = 1;
+            spin_unlock_irqrestore(&exitreg_lock, fl);
             return;
         }
     }
@@ -144,6 +148,7 @@ static void record_exit(const char *name, long code) {
         g_exits[g_exit_count].seen = 1;
         g_exit_count++;
     }
+    spin_unlock_irqrestore(&exitreg_lock, fl);
 }
 
 static void syscall_handler(isr_frame_t *f) {
@@ -198,6 +203,12 @@ static void syscall_handler(isr_frame_t *f) {
             break;
         }
         bool ok = true;
+        /* BUG-022: the whole copy runs with interrupts off - it flips
+         * CR3 per page (page_map_into) and a preemption inside would
+         * resume with the parent's CR3 while the code still believes
+         * it is under the child's tables, routing PTE writes into the
+         * wrong address space. ~a dozen pages: a few microseconds. */
+        uint64_t irqfl = irq_save();
         for (uint64_t va = 0x10000000ull; va < 0x12000000ull; va += 4096) {
             uint64_t pa = page_get_phys(va);
             if (!pa)
@@ -207,21 +218,27 @@ static void syscall_handler(isr_frame_t *f) {
                 ok = false;
                 break;
             }
-            if (!page_map(PAGE_COPY_VA, fr, PAGE_PRESENT | PAGE_WRITE)) {
-                pmm_free(fr);
-                ok = false;
-                break;
+            /* BUG-024: the window leaf PTE is shared across address
+             * spaces - serialize against page_new_pml4_user (and any
+             * other window user) for the whole map/copy/unmap step */
+            spin_lock(&page_window_lock);
+            bool mapped = page_map(PAGE_COPY_VA, fr,
+                                   PAGE_PRESENT | PAGE_WRITE);
+            if (mapped) {
+                memcpy((void *)(uintptr_t)PAGE_COPY_VA,
+                       (const void *)(uintptr_t)va, 4096);
+                page_unmap(PAGE_COPY_VA);
             }
-            memcpy((void *)(uintptr_t)PAGE_COPY_VA, (const void *)(uintptr_t)va,
-                   4096);
-            page_unmap(PAGE_COPY_VA);
-            if (!page_map_into(cp->pml4_phys, va, fr,
-                               PAGE_PRESENT | PAGE_WRITE | PAGE_USER)) {
+            bool inok = mapped && page_map_into(cp->pml4_phys, va, fr,
+                                   PAGE_PRESENT | PAGE_WRITE | PAGE_USER);
+            spin_unlock(&page_window_lock);
+            if (!inok) {
                 pmm_free(fr);
                 ok = false;
                 break;
             }
         }
+        irq_restore(irqfl);
         tcb_t *ct = ok ? thread_create_user_fork(cname, f) : 0;
         if (!ct) {
             process_kill(cp);
@@ -371,16 +388,26 @@ long syscall_exit_code(void) { return g_exit_code; }
 int  syscall_exit_seen(void) { return g_exit_seen; }
 
 long syscall_exit_code_of(const char *name) {
+    uint64_t fl = spin_lock_irqsave(&exitreg_lock);
     for (int i = 0; i < g_exit_count; i++)
-        if (strncmp(g_exits[i].name, name, THREAD_NAME_MAX) == 0)
-            return g_exits[i].code;
+        if (strncmp(g_exits[i].name, name, THREAD_NAME_MAX) == 0) {
+            long c = g_exits[i].code;
+            spin_unlock_irqrestore(&exitreg_lock, fl);
+            return c;
+        }
+    spin_unlock_irqrestore(&exitreg_lock, fl);
     return -1;
 }
 
 int syscall_exit_seen_of(const char *name) {
+    uint64_t fl = spin_lock_irqsave(&exitreg_lock);
     for (int i = 0; i < g_exit_count; i++)
-        if (strncmp(g_exits[i].name, name, THREAD_NAME_MAX) == 0)
-            return g_exits[i].seen;
+        if (strncmp(g_exits[i].name, name, THREAD_NAME_MAX) == 0) {
+            int s = g_exits[i].seen;
+            spin_unlock_irqrestore(&exitreg_lock, fl);
+            return s;
+        }
+    spin_unlock_irqrestore(&exitreg_lock, fl);
     return 0;
 }
 

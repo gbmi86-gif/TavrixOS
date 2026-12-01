@@ -97,6 +97,8 @@ set(KERNEL_SOURCES
     ui/ui.c
     ui/ui_gfx.c
     ui/font.c
+    video/video.c
+    gem/gem.c
 )
 
 set(KERNEL_ASM_SOURCES

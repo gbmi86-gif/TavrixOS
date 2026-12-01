@@ -23,7 +23,7 @@ SRCS="kernel/kernel.c kernel/kprintf.c kernel/string.c kernel/tests.c
  process/process.c process/session.c crypto/crc32.c crypto/sha256.c
  crypto/sha512.c crypto/hash.c crypto/salt.c crypto/crypto.c crypto/ack.c
  crypto/sigverify.c crypto/ed25519.c ipc/uuid.c ipc/pmitc.c
- acpi/acpi.c apic/apic.c smp/smp.c ui/ui.c ui/ui_gfx.c ui/font.c"
+ acpi/acpi.c apic/apic.c smp/smp.c ui/ui.c ui/ui_gfx.c ui/font.c video/video.c gem/gem.c"
 
 ASMS="arch/x86-64/entry.asm arch/x86-64/gdt.asm arch/x86-64/idt.asm
  arch/x86-64/isr.asm arch/x86-64/cpu.asm arch/x86-64/context.asm arch/x86-64/ap_trampoline.asm"

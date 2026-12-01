@@ -394,7 +394,6 @@ vbe_probe:
     jne .done
 
     mov dword [BOOTINFO_ADDR+56], 1
-   ; BISECT 7: back to text mode right after the set
     movzx eax, word [es:di+18]      ; width
     mov [BOOTINFO_ADDR+60], eax
     movzx eax, word [es:di+20]      ; height

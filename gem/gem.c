@@ -1,0 +1,802 @@
+/* gem/gem.c - TavrixOS "Gem" graphical environment v2 (interactive).
+ *
+ * Pixel-level desktop over the bochs dispi LFB: wallpaper themes, top
+ * status bar, welcome window with live system values, notes window,
+ * taskbar with WORKING buttons, a real PS/2 mouse pointer with click
+ * routing, and a built-in Gem shell window fed from the kernel
+ * keyboard (SPSC key queue: the main thread produces, the gem thread
+ * consumes and draws - no shared-state races).
+ *
+ * The functional console stays on serial COM1; ESC hands the screen
+ * back to the text dashboard.
+ */
+#include "gem.h"
+#include "../video/video.h"
+#include "../io/io.h"
+#include "../io/mouse.h"
+#include "../scheduler/scheduler.h"
+#include "../smp/smp.h"
+#include "../memory/pmm.h"
+#include "../cpu/cpu.h"
+#include "../time/time.h"
+#include "../time/timer.h"
+#include "../threads/threads.h"
+#include "../kernel/kprintf.h"
+#include "../kernel/string.h"
+#include "../kernel/kernel.h"
+#include "../kernel/tests.h"
+
+#include <stddef.h>
+
+/* ---- palette ---- */
+static uint32_t col_bar_bg, col_bar_fg;
+static uint32_t col_win_bg, col_win_border, col_title_a, col_title_b;
+static uint32_t col_text, col_dim, col_task_bg, col_btn_bg, col_btn_border;
+static uint32_t col_accent, col_cursor, col_cursor_line;
+
+/* three wallpaper themes: navy/teal, purple night, forest */
+static uint32_t th_wall_a[3], th_wall_b[3];
+static int theme;
+
+/* live-region coordinates (the refresh thread redraws these) */
+static uint32_t r_top_x, r_top_y;          /* top bar right text        */
+static uint32_t r_stats_x, r_stats_y;      /* welcome window smp line   */
+static uint32_t r_clock_x, r_clock_y;      /* taskbar clock             */
+static uint32_t r_up_x, r_up_y;            /* taskbar uptime            */
+
+static bool gem_ready;
+static bool gem_mouse_listener_set;
+
+/* ---- taskbar button geometry (draw + hit-test share these) ---- */
+#define BTN_H 24
+#define BTN_Y()  (video_height() - 36 + 6)
+
+/* ---- windows ---- */
+enum { WIN_SHELL, WIN_TESTS, WIN_ABOUT, WIN_COUNT };
+typedef struct {
+    bool     open;
+    uint32_t x, y, w, h;
+    const char *title;
+} gwin_t;
+static gwin_t wins[WIN_COUNT] = {
+    { false, 300, 170, 480, 360, "Gem shell"          },
+    { false, 330, 210, 430, 290, "Self test results"  },
+    { false, 350, 240, 400, 250, "About TavrixOS"     },
+};
+
+/* ---- shell state (SPSC: main thread produces keys, gem thread eats) */
+#define SH_LINES 10                 /* output ring                   */
+#define SH_LLEN  56
+#define SH_LINE  44                 /* input buffer capacity         */
+static char         sh_out[SH_LINES][SH_LLEN];
+static uint32_t     sh_head, sh_count;         /* ring                */
+static char         sh_line[SH_LINE + 1];
+static uint32_t     sh_len;
+static volatile uint32_t key_head, key_tail;   /* SPSC key queue      */
+static char         key_q[64];
+
+/* ---- mouse pointer (arrow, 14x16 box, snapshot/restore) ----
+ * BUG-033: the erase must happen at the position the sprite was drawn
+ * at (cur_dx/cur_dy), never at the live coordinates. The IRQ moves the
+ * cursor between paint and erase (the gem thread sleeps between them);
+ * restoring at the live spot stamped a permanent arrow trail along the
+ * pointer's whole path - exactly the ghosts on the user's screenshot. */
+static const char *cur_sprite[16] = {
+    "X             ",
+    "XX            ",
+    "XWX           ",
+    "XWWX          ",
+    "XWWWX         ",
+    "XWWWWX        ",
+    "XWWWWWX       ",
+    "XWWWWWWX      ",
+    "XWWWWWWWX     ",
+    "XWWWWWWWWX    ",
+    "XWWWWWWWWWX   ",
+    "XWWWWXXXXXX   ",
+    "XWXWWX        ",
+    "XX XWWX       ",
+    "    XWWX      ",
+    "     XX       ",
+};
+#define CUR_W 14
+#define CUR_H 16
+
+static uint32_t cur_x, cur_y;              /* live position (IRQ-owned)  */
+static uint32_t cur_dx, cur_dy;            /* position the sprite is at  */
+static volatile bool cur_moved;
+static volatile bool click_pending;        /* left-button press edge     */
+static volatile uint32_t click_x, click_y;
+static uint8_t prev_buttons;
+static bool cur_drawn;
+static uint32_t snap[CUR_H][CUR_W];
+
+/* IRQ context: PS/2 deltas -> absolute pixels + click edges. Only
+ * aligned stores here; the gem thread does all drawing. Signed math
+ * with clamping: the old unsigned wrap threw the pointer to the far
+ * edge instead of stopping it at the left/top border. */
+static void gem_mouse_irq(const mouse_event_t *ev) {
+    if (!gem_ready)
+        return;
+    int nx = (int)cur_x + ev->dx;
+    int ny = (int)cur_y - ev->dy;          /* PS/2 dy>0 = up            */
+    if (nx < 0) nx = 0;
+    if (ny < 0) ny = 0;
+    if (nx >= (int)video_width())  nx = (int)video_width() - 1;
+    if (ny >= (int)video_height()) ny = (int)video_height() - 1;
+    cur_x = (uint32_t)nx;
+    cur_y = (uint32_t)ny;
+    uint8_t b = ev->flags & 7;
+    if ((b & 1) && !(prev_buttons & 1)) {  /* left button press edge    */
+        click_x = cur_x + 6;               /* the arrow tip             */
+        click_y = cur_y + 8;
+        click_pending = true;
+    }
+    prev_buttons = b;
+    cur_moved = true;
+}
+
+/* ---- key queue (main thread producer) ---- */
+void gem_key(char ch) {
+    if (!gem_ready)
+        return;
+    uint32_t h = key_head;
+    if (h - key_tail >= sizeof(key_q))
+        return;                            /* queue full: drop          */
+    key_q[h & (sizeof(key_q) - 1)] = ch;
+    key_head = h + 1;
+}
+
+/* erase: restore the background at the position the sprite was drawn
+ * at - independent of where the cursor is NOW. */
+static void cursor_erase(void) {
+    if (!cur_drawn)
+        return;
+    for (uint32_t r = 0; r < CUR_H; r++) {
+        uint32_t py = cur_dy + r;
+        if (py >= video_height())
+            break;
+        uint32_t *row = video_fb() + py * (video_pitch() / 4) + cur_dx;
+        for (uint32_t c = 0; c < CUR_W; c++)
+            if (cur_dx + c < video_width())
+                row[c] = snap[r][c];
+    }
+    cur_drawn = false;
+}
+
+/* paint: snapshot the background and draw the sprite at one consistent
+ * position (read once, so an IRQ mid-paint cannot desync snap/sprite).
+ * Always erases first: painting twice without an erase would bake the
+ * sprite into its own snapshot -> permanent ghost. */
+static void cursor_paint(void) {
+    if (!gem_ready)
+        return;
+    cursor_erase();
+    uint32_t px = cur_x, py = cur_y;
+    for (uint32_t r = 0; r < CUR_H; r++) {
+        uint32_t pyr = py + r;
+        if (pyr >= video_height())
+            break;
+        uint32_t *row = video_fb() + pyr * (video_pitch() / 4) + px;
+        const char *sp = cur_sprite[r];
+        for (uint32_t c = 0; c < CUR_W; c++) {
+            if (px + c >= video_width())
+                break;
+            snap[r][c] = row[c];           /* remember the background   */
+            if (sp[c] == 'W')
+                row[c] = col_cursor;
+            else if (sp[c] == 'X')
+                row[c] = col_cursor_line;
+        }
+    }
+    cur_dx = px;
+    cur_dy = py;
+    cur_drawn = true;
+}
+
+/* ---- drawing helpers ---- */
+static void bar_button(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                       const char *label) {
+    gfx_rect(x, y, w, h, col_btn_bg);
+    gfx_frame(x, y, w, h, col_btn_bg, col_btn_border);
+    uint32_t tw = gfx_text_w(label);
+    gfx_text(x + (w - tw) / 2, y + (h - 16) / 2, label, col_bar_fg);
+}
+
+static void window(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                   const char *title) {
+    gfx_rect(x, y, w, h, col_win_bg);
+    gfx_frame(x, y, w, h, col_win_bg, col_win_border);
+    for (uint32_t r = 0; r < 30; r++) {    /* gradient title bar        */
+        uint32_t t = r * 255 / 29;
+        uint32_t c = ((col_title_a & 0xFF00FFu) * (255 - t) / 255 +
+                      (col_title_b & 0xFF00FFu) * t / 255) & 0xFF00FFu;
+        c |= ((col_title_a & 0x00FF00u) * (255 - t) / 255 +
+              (col_title_b & 0x00FF00u) * t / 255) & 0x00FF00u;
+        gfx_rect(x + 1, y + 1 + r, w - 2, 1, c);
+    }
+    gfx_text(x + w - 66, y + 7, "_", col_bar_fg);
+    gfx_text(x + w - 46, y + 7, "[]", col_bar_fg);
+    gfx_text_on(x + w - 26, y + 7, "X", col_bar_fg, 0xB02020);
+    gfx_text(x + 12, y + 7, title, col_bar_fg);
+}
+
+static bool hit_x_button(const gwin_t *g, uint32_t cx, uint32_t cy) {
+    return cx >= g->x + g->w - 28 && cx < g->x + g->w - 12 &&
+           cy >= g->y + 5 && cy < g->y + 25;
+}
+
+static void kv_line(uint32_t x, uint32_t y, const char *k, const char *v) {
+    gfx_text(x, y, k, col_dim);
+    gfx_text(x + 120, y, v, col_text);
+}
+
+static void fmt_uptime(char *buf, size_t n) {
+    uint64_t s = timer_ms() / 1000;
+    ksprintf(buf, n, "up %llu:%02llu:%02llu",
+             (unsigned long long)(s / 3600),
+             (unsigned long long)((s / 60) % 60),
+             (unsigned long long)(s % 60));
+}
+
+/* live regions: callers erase/paint the cursor around these redraws
+ * (the helpers never touch the pointer themselves) */
+static void top_line(char *line, size_t n) {
+    char up[32];
+    fmt_uptime(up, sizeof(up));
+    ksprintf(line, n, "%u cores - %llu MB free - %s",
+             smp_cpu_count(),
+             (unsigned long long)(pmm_free_frames() * 4 / 1024), up);
+}
+
+static void redraw_top(void) {
+    char line[96];
+    top_line(line, sizeof(line));
+    gfx_rect(r_top_x - 4, r_top_y - 3, gfx_text_w(line) + 8, 22, col_bar_bg);
+    gfx_text(r_top_x, r_top_y, line, col_bar_fg);
+}
+
+static void redraw_stats(void) {
+    char line[128];
+    int pw = 0, fw = 0, sw = 0;
+    tests_results(&pw, &fw, &sw);
+    ksprintf(line, sizeof(line), "smp: %u cores online - busy c0=%u",
+             smp_cpu_count(), sched_busy_ticks(0));
+    for (uint32_t c = 1; c < smp_cpu_count() && c < 4; c++)
+        ksprintf(line + strlen(line), sizeof(line) - strlen(line),
+                 " c%u=%u", c, sched_busy_ticks(c));
+    ksprintf(line + strlen(line), sizeof(line) - strlen(line),
+             " - tests %d/%d", pw, fw);
+    gfx_rect(r_stats_x - 2, r_stats_y - 2, 440, 20, col_win_bg);
+    gfx_text(r_stats_x, r_stats_y, line, col_accent);
+}
+
+static void redraw_clock(void) {
+    rtc_time_t t;
+    char clk[24], up[32];
+    if (time_read_rtc(&t))
+        ksprintf(clk, sizeof(clk), "%02u:%02u:%02u",
+                 t.hour, t.minute, t.second);
+    else
+        ksprintf(clk, sizeof(clk), "--:--:--");
+    fmt_uptime(up, sizeof(up));
+    gfx_rect(r_clock_x - 2, r_clock_y - 2, 96, 20, col_task_bg);
+    gfx_text(r_clock_x, r_clock_y, clk, col_bar_fg);
+    gfx_rect(r_up_x - 2, r_up_y - 2, 132, 20, col_task_bg);
+    gfx_text(r_up_x, r_up_y, up, col_dim);
+}
+
+/* ---- shell: output ring + command execution (gem thread only) ---- */
+static void sh_push(const char *s) {
+    ksprintf(sh_out[sh_head], SH_LLEN, "%s", s);
+    sh_head = (sh_head + 1) % SH_LINES;
+    if (sh_count < SH_LINES)
+        sh_count++;
+}
+
+static void gem_desktop_repaint(void);
+
+static void sh_exec(const char *cmd) {
+    char buf[SH_LLEN];
+    ksprintf(buf, sizeof(buf), "gem> %s", cmd);
+    sh_push(buf);
+    if (!strcmp(cmd, "help")) {
+        sh_push("commands: help uptime verdict mem theme clear exit");
+    } else if (!strcmp(cmd, "uptime")) {
+        fmt_uptime(buf, sizeof(buf));
+        sh_push(buf);
+    } else if (!strcmp(cmd, "verdict")) {
+        int p = 0, f = 0, s = 0;
+        tests_results(&p, &f, &s);
+        ksprintf(buf, sizeof(buf), "%d passed, %d failed (%d skipped)",
+                 p, f, s);
+        sh_push(buf);
+    } else if (!strcmp(cmd, "mem")) {
+        ksprintf(buf, sizeof(buf), "%llu MB free of %llu MB",
+                 (unsigned long long)(pmm_free_frames() * 4 / 1024),
+                 (unsigned long long)(pmm_total_frames() * 4 / 1024));
+        sh_push(buf);
+    } else if (!strcmp(cmd, "theme")) {
+        theme = (theme + 1) % 3;
+        ksprintf(buf, sizeof(buf), "wallpaper theme %d", theme);
+        sh_push(buf);
+        gem_desktop_repaint();
+    } else if (!strcmp(cmd, "clear")) {
+        sh_head = 0;
+        sh_count = 0;
+    } else if (!strcmp(cmd, "exit")) {
+        wins[WIN_SHELL].open = false;
+        gem_desktop_repaint();
+    } else {
+        ksprintf(buf, sizeof(buf), "unknown: %s - try help", cmd);
+        sh_push(buf);
+    }
+}
+
+/* ---- window bodies ---- */
+static void draw_shell(void) {
+    const gwin_t *g = &wins[WIN_SHELL];
+    window(g->x, g->y, g->w, g->h, g->title);
+    uint32_t oy = g->y + 40;
+    for (uint32_t i = 0; i < sh_count; i++) {   /* oldest -> newest     */
+        uint32_t idx = (sh_head + SH_LINES - sh_count + i) % SH_LINES;
+        gfx_text(g->x + 14, oy + i * 20, sh_out[idx], col_text);
+    }
+    char line[SH_LINE + 12];
+    ksprintf(line, sizeof(line), "gem> %s_", sh_line);
+    gfx_rect(g->x + 10, g->y + g->h - 34, g->w - 20, 22, col_task_bg);
+    gfx_frame(g->x + 10, g->y + g->h - 34, g->w - 20, 22,
+              col_task_bg, col_win_border);
+    gfx_text(g->x + 16, g->y + g->h - 30, line, col_accent);
+}
+
+static void draw_tests(void) {
+    const gwin_t *g = &wins[WIN_TESTS];
+    window(g->x, g->y, g->w, g->h, g->title);
+    int p = 0, f = 0, s = 0;
+    tests_results(&p, &f, &s);
+    uint32_t lx = g->x + 20, ly = g->y + 52;
+    char line[96];
+    ksprintf(line, sizeof(line), "%d passed, %d failed (%d skipped)",
+             p, f, s);
+    kv_line(lx, ly,      "verdict", f ? "FAILURES - see serial"
+                                      : "ALL TESTS PASSED");
+    kv_line(lx, ly + 28, "counts",  line);
+    kv_line(lx, ly + 56, "phases",  "1 boot-context, 2 threaded");
+    kv_line(lx, ly + 84, "stream",  "serial COM1 (grep-friendly)");
+    gfx_text(lx, ly + 130, "the full [test] log lives on COM1 115200.",
+             col_dim);
+    gfx_text(lx, ly + 150, "every line starts with [test] PASS/FAIL.",
+             col_dim);
+}
+
+static void draw_about(void) {
+    const gwin_t *g = &wins[WIN_ABOUT];
+    window(g->x, g->y, g->w, g->h, g->title);
+    uint32_t lx = g->x + 20, ly = g->y + 52;
+    char line[96];
+    const cpu_info_t *ci = cpu_info();
+    ksprintf(line, sizeof(line), "%s family %u model %u",
+             ci->vendor, ci->family, ci->model);
+    kv_line(lx, ly,      "os",      "TavrixOS " TAVRIX_VERSION " - Gem v2");
+    kv_line(lx, ly + 28, "cpu",     line);
+    kv_line(lx, ly + 56, "cores",   "fair-share SMP, APs online");
+    kv_line(lx, ly + 84, "console", "serial COM1 115200");
+    gfx_text(lx, ly + 128, "click taskbar buttons; ESC -> text UI.",
+             col_dim);
+}
+
+/* ---- full desktop ---- */
+static void gem_desktop_repaint(void) {
+    uint32_t W = video_width(), H = video_height();
+
+    cursor_erase();                        /* one paint at the end only */
+    /* wallpaper: vertical gradient + dot grid */
+    uint32_t wa = th_wall_a[theme], wb = th_wall_b[theme];
+    for (uint32_t y = 0; y < H; y++) {
+        uint32_t t = y * 255 / (H - 1);
+        uint32_t r = ((wa & 0xFF0000u) >> 16) * (255 - t) / 255 +
+                     ((wb & 0xFF0000u) >> 16) * t / 255;
+        uint32_t g = ((wa & 0x00FF00u) >> 8) * (255 - t) / 255 +
+                     ((wb & 0x00FF00u) >> 8) * t / 255;
+        uint32_t b = (wa & 0x0000FFu) * (255 - t) / 255 +
+                     (wb & 0x0000FFu) * t / 255;
+        uint32_t c = gfx_rgb((uint8_t)r, (uint8_t)g, (uint8_t)b);
+        uint32_t *row = video_fb() + y * (video_pitch() / 4);
+        for (uint32_t x = 0; x < W; x++)
+            row[x] = c;
+        for (uint32_t x = (y % 32) ? 16 : 0; x < W; x += 32)
+            row[x] = gfx_rgb((uint8_t)(r + 10), (uint8_t)(g + 10),
+                             (uint8_t)(b + 12));
+    }
+
+    /* top bar */
+    gfx_rect(0, 0, W, 28, col_bar_bg);
+    gfx_rect(0, 28, W, 1, col_accent);
+    gfx_text(12, 6, "TavrixOS " TAVRIX_VERSION " - Gem", col_bar_fg);
+    char top[96];
+    top_line(top, sizeof(top));
+    r_top_x = W - gfx_text_w(top) - 12;
+    r_top_y = 6;
+    gfx_text(r_top_x, r_top_y, top, col_bar_fg);
+
+    /* welcome window */
+    uint32_t wx = 140, wy = 88, ww = 744, wh = 470;
+    window(wx, wy, ww, wh, "Welcome to TavrixOS - Gem v2");
+    uint32_t lx = wx + 24, ly = wy + 48;
+    char line[96];
+    const cpu_info_t *ci = cpu_info();
+    ksprintf(line, sizeof(line), "%s family %u model %u - sse sse2",
+             ci->vendor, ci->family, ci->model);
+    kv_line(lx, ly,       "cpu",     line);
+    ksprintf(line, sizeof(line), "%llu MB free of %llu MB",
+             (unsigned long long)(pmm_free_frames() * 4 / 1024),
+             (unsigned long long)(pmm_total_frames() * 4 / 1024));
+    kv_line(lx, ly + 24,  "memory",  line);
+    kv_line(lx, ly + 48,  "ipc",     "pmitc pack/messenger/uuid/track/crc32");
+    kv_line(lx, ly + 72,  "crypto",  "sha256 sha512 hmac ed25519 salt");
+    kv_line(lx, ly + 96,  "console", "serial COM1 115200 (logs + terminal)");
+    kv_line(lx, ly + 120, "mouse",   mouse_present() ?
+                                      "PS/2 pointer + clicks live" :
+                                      "PS/2 not detected");
+    int pw = 0, fw = 0, sw = 0;
+    tests_results(&pw, &fw, &sw);
+    ksprintf(line, sizeof(line), "%d passed, %d failed%s", pw, fw,
+             sw ? " (1 skipped on smp)" : "");
+    kv_line(lx, ly + 144, "self test", line);
+    gfx_rect(lx, ly + 176, ww - 48, 1, col_win_border);
+    r_stats_x = lx;
+    r_stats_y = ly + 192;
+    redraw_stats();
+    gfx_text(lx, ly + 224,
+             "Buttons work, and keyboard shortcuts too: s shell,",
+             col_dim);
+    gfx_text(lx, ly + 244,
+             "t tests, a about, g theme. Type help inside the shell!",
+             col_dim);
+
+    /* notes window */
+    uint32_t nx = 140, ny = 584, nw = 400, nh = 136;
+    window(nx, ny, nw, nh, "Gem notes");
+    gfx_text(nx + 16, ny + 40, "BUG-033 closed: pointer trail gone.",
+             col_text);
+    gfx_text(nx + 16, ny + 62, "paint/erase at one consistent spot.",
+             col_text);
+    gfx_text(nx + 16, ny + 84, "v2: clicks + shell window inside Gem.",
+             col_dim);
+
+    /* taskbar */
+    uint32_t ty = H - 36;
+    gfx_rect(0, ty, W, 36, col_task_bg);
+    gfx_rect(0, ty, W, 1, col_accent);
+    bar_button(8,   BTN_Y(), 96, BTN_H, "\x10 Gem");
+    bar_button(120, BTN_Y(), 88, BTN_H, "Shell");
+    bar_button(216, BTN_Y(), 88, BTN_H, "Tests");
+    bar_button(312, BTN_Y(), 88, BTN_H, "About");
+    char clk[24];
+    rtc_time_t t;
+    if (time_read_rtc(&t))
+        ksprintf(clk, sizeof(clk), "%02u:%02u:%02u",
+                 t.hour, t.minute, t.second);
+    else
+        ksprintf(clk, sizeof(clk), "--:--:--");
+    r_clock_x = W - 12 - gfx_text_w(clk) - 128;
+    r_clock_y = ty + 10;
+    gfx_text(r_clock_x, r_clock_y, clk, col_bar_fg);
+    char ub[32];
+    fmt_uptime(ub, sizeof(ub));
+    r_up_x = W - 12 - gfx_text_w(ub);
+    r_up_y = ty + 10;
+    gfx_text(r_up_x, r_up_y, ub, col_dim);
+
+    /* open windows (on top of everything but the cursor) */
+    if (wins[WIN_SHELL].open) draw_shell();
+    if (wins[WIN_TESTS].open) draw_tests();
+    if (wins[WIN_ABOUT].open) draw_about();
+
+    cursor_paint();
+}
+
+/* ---- click routing (gem thread context) ---- */
+static void gem_click(uint32_t cx, uint32_t cy) {
+    uint32_t H = video_height();
+    bool acted = false;
+    if (cy >= H - 36) {                    /* the taskbar strip         */
+        if (cx >= 8 && cx < 104) {         /* diamond: next theme       */
+            theme = (theme + 1) % 3;
+            acted = true;
+            kprintf("[gem] theme -> %d\n", theme);
+        } else if (cx >= 120 && cx < 208) {
+            wins[WIN_SHELL].open = !wins[WIN_SHELL].open;
+            acted = true;
+        } else if (cx >= 216 && cx < 304) {
+            wins[WIN_TESTS].open = !wins[WIN_TESTS].open;
+            acted = true;
+        } else if (cx >= 312 && cx < 400) {
+            wins[WIN_ABOUT].open = !wins[WIN_ABOUT].open;
+            acted = true;
+        }
+    } else {
+        for (int i = 0; i < WIN_COUNT; i++)
+            if (wins[i].open && hit_x_button(&wins[i], cx, cy)) {
+                wins[i].open = false;
+                acted = true;
+                kprintf("[gem] window %d closed\n", i);
+                break;
+            }
+    }
+    if (acted)
+        gem_desktop_repaint();
+}
+
+/* ---- refresh thread ---- */
+static void gem_thread(void *arg) {
+    (void)arg;
+    uint32_t last_sec = 0xFFFFFFFFu;
+    for (;;) {
+        if (!gem_ready)
+            thread_exit();
+        thread_sleep_ms(25);               /* pointer cadence           */
+
+        /* keyboard: drain the SPSC queue (main thread produces). With
+         * the shell closed, s/t/a/g act as window shortcuts; once the
+         * shell is open every key types into its input line. */
+        while (key_tail != key_head) {
+            char c = key_q[key_tail & (sizeof(key_q) - 1)];
+            key_tail++;
+            if (!wins[WIN_SHELL].open) {
+                bool shortcut = true;
+                if (c == 's')
+                    wins[WIN_SHELL].open = true;
+                else if (c == 't')
+                    wins[WIN_TESTS].open = !wins[WIN_TESTS].open;
+                else if (c == 'a')
+                    wins[WIN_ABOUT].open = !wins[WIN_ABOUT].open;
+                else if (c == 'g')
+                    theme = (theme + 1) % 3;
+                else
+                    shortcut = false;
+                if (shortcut) {
+                    kprintf("[gem] key shortcut '%c'\n", c);
+                    gem_desktop_repaint();
+                    continue;
+                }
+            }
+            if (c == '\n' || c == '\r') {
+                sh_line[sh_len] = 0;
+                sh_exec(sh_line);
+                sh_len = 0;
+            } else if (c == 0x08 || c == 0x7F) {
+                if (sh_len)
+                    sh_len--;
+            } else if (c >= 32 && c < 127 && sh_len < SH_LINE) {
+                sh_line[sh_len++] = c;
+            }
+            if (wins[WIN_SHELL].open)
+                draw_shell();
+        }
+
+        /* clicks */
+        if (click_pending) {
+            click_pending = false;
+            gem_click(click_x, click_y);
+        }
+
+        /* pointer movement: erase the old spot, paint the new one.
+         * cursor_paint erases the previously drawn position itself, so
+         * an IRQ that fired while we slept cannot leave a trail. */
+        if (cur_moved && gem_ready) {
+            cursor_paint();
+            cur_moved = false;
+        }
+
+        /* once per kernel second: live values */
+        uint32_t sec = (uint32_t)(timer_ms() / 1000);
+        if (sec != last_sec && gem_ready) {
+            last_sec = sec;
+            cursor_erase();
+            redraw_top();
+            redraw_stats();
+            redraw_clock();
+            cursor_paint();
+        }
+    }
+}
+
+/* ---- entry / exit ---- */
+void gem_stop(void) {
+    gem_ready = false;                     /* the gem thread exits      */
+    cursor_erase();
+    if (gem_mouse_listener_set)
+        mouse_set_listener(0);
+    gem_mouse_listener_set = false;
+    video_text_mode();
+    kprintf("[gem] screen handed back to the text dashboard\n");
+}
+
+/* region helpers shared by both selftest phases */
+static void region_capture(uint32_t px, uint32_t py,
+                           uint32_t out[CUR_H][CUR_W]) {
+    for (uint32_t r = 0; r < CUR_H; r++) {
+        uint32_t y = py + r;
+        if (y >= video_height())
+            break;
+        uint32_t *row = video_fb() + y * (video_pitch() / 4) + px;
+        for (uint32_t c = 0; c < CUR_W && px + c < video_width(); c++)
+            out[r][c] = row[c];
+    }
+}
+
+static bool region_matches(uint32_t px, uint32_t py,
+                           const uint32_t ref[CUR_H][CUR_W]) {
+    for (uint32_t r = 0; r < CUR_H; r++) {
+        uint32_t y = py + r;
+        if (y >= video_height())
+            break;
+        uint32_t *row = video_fb() + y * (video_pitch() / 4) + px;
+        for (uint32_t c = 0; c < CUR_W && px + c < video_width(); c++)
+            if (row[c] != ref[r][c])
+                return false;
+    }
+    return true;
+}
+
+/* ---- BUG-033 regression, phase 1: paint/erase must round-trip every
+ * pixel. Runs before the mouse listener is registered, so nothing else
+ * draws. Sampled positions include clipped corners (right/bottom). ---- */
+static bool cursor_trail_selftest(void) {
+    static const uint32_t pts[][2] = {
+        {512, 384}, {60, 40},  {300, 500}, {880, 120}, {900, 560},
+        {1000, 700}, {1017, 758}, {0, 0},  {1016, 100},
+    };
+    uint32_t ref[CUR_H][CUR_W];
+    for (uint32_t i = 0; i < sizeof(pts) / sizeof(pts[0]); i++) {
+        uint32_t px = pts[i][0], py = pts[i][1];
+        cur_x = px;
+        cur_y = py;
+        cursor_erase();                    /* clear the previous sample */
+        region_capture(px, py, ref);       /* clean background          */
+        cursor_paint();
+        if (!cur_drawn) {
+            kprintf("[gem] FAIL trail: paint no-op at %u,%u\n", px, py);
+            return false;
+        }
+        cursor_erase();
+        if (!region_matches(px, py, ref)) {
+            kprintf("[gem] FAIL trail: residue at %u,%u\n", px, py);
+            return false;
+        }
+    }
+    kprintf("[gem] pointer trail selftest ok (9 positions, no residue)\n");
+    return true;
+}
+
+/* ---- BUG-033 regression, phase 2: simulated movement. The IRQ moves
+ * the cursor between paint and erase (the exact trail mechanism from
+ * the user's screenshot): each repaint must restore the OLD spot byte
+ * for byte and stop cleanly at clamped screen edges. ---- */
+static bool cursor_move_selftest(void) {
+    static const int32_t mv[][2] = {       /* dx, dy (dy>0 = up)       */
+        { 120, -80 }, { -200, -60 }, { 300, 200 }, { -150, 100 },
+        { 60, -300 }, { -420, 0 }, { 900, 0 },          /* right edge   */
+        { -350, -250 },                                 /* bottom edge  */
+        { -1200, 400 },                                 /* left edge    */
+        { 150, -80 },
+    };
+    uint32_t bg[CUR_H][CUR_W], prev[CUR_H][CUR_W];
+    uint32_t px = video_width() / 2, py = video_height() / 2;
+    uint32_t prefx = 0, prefy = 0;
+    bool have_prev = false;
+    cur_x = px;
+    cur_y = py;
+    cursor_erase();                        /* clean start              */
+    for (uint32_t i = 0; i < sizeof(mv) / sizeof(mv[0]); i++) {
+        /* the previous spot must already be byte-identical: the last
+         * paint of the packet loop restored it (BUG-033 mechanism) */
+        if (have_prev && !region_matches(prefx, prefy, prev)) {
+            kprintf("[gem] FAIL move: trail left at %u,%u\n",
+                    prefx, prefy);
+            return false;
+        }
+        cursor_erase();                    /* sprite off at px,py      */
+        region_capture(px, py, bg);        /* true clean background    */
+        cursor_paint();                    /* sprite now at px,py      */
+        if (!cur_drawn || cur_dx != px || cur_dy != py) {
+            kprintf("[gem] FAIL move: paint off-target at %u,%u\n",
+                    px, py);
+            return false;
+        }
+        for (uint32_t r = 0; r < CUR_H; r++)
+            for (uint32_t c = 0; c < CUR_W; c++)
+                prev[r][c] = bg[r][c];
+        prefx = px;
+        prefy = py;
+        have_prev = true;
+        int32_t dx = mv[i][0], dy = mv[i][1];
+        while (dx || dy) {                 /* 1-3 PS/2 packets, IRQ ctx */
+            int32_t sx = dx > 100 ? 100 : dx < -100 ? -100 : dx;
+            int32_t sy = dy > 100 ? 100 : dy < -100 ? -100 : dy;
+            mouse_event_t ev = { sx, sy, 0 };
+            gem_mouse_irq(&ev);
+            dx -= sx;
+            dy -= sy;
+            cursor_paint();                /* the gem thread does this  */
+        }
+        if (cur_x == prefx && cur_y == prefy) {
+            kprintf("[gem] FAIL move: cursor stuck at %u,%u\n", px, py);
+            return false;
+        }
+        px = cur_x;
+        py = cur_y;
+    }
+    cursor_erase();
+    if (!region_matches(prefx, prefy, prev)) {
+        kprintf("[gem] FAIL move: final trail at %u,%u\n", prefx, prefy);
+        return false;
+    }
+    kprintf("[gem] pointer movement selftest ok "
+            "(10 waypoints, edges clamped)\n");
+    return true;
+}
+
+bool gem_start(void) {
+    col_bar_bg      = gfx_rgb(24, 28, 44);
+    col_bar_fg      = gfx_rgb(235, 238, 245);
+    col_win_bg      = gfx_rgb(16, 18, 28);
+    col_win_border  = gfx_rgb(64, 84, 160);
+    col_title_a     = gfx_rgb(18, 70, 170);
+    col_title_b     = gfx_rgb(30, 130, 220);
+    col_text        = gfx_rgb(225, 228, 235);
+    col_dim         = gfx_rgb(130, 140, 165);
+    col_task_bg     = gfx_rgb(20, 24, 38);
+    col_btn_bg      = gfx_rgb(34, 40, 60);
+    col_btn_border  = gfx_rgb(80, 96, 150);
+    col_accent      = gfx_rgb(70, 160, 255);
+    col_cursor      = gfx_rgb(255, 255, 255);
+    col_cursor_line = gfx_rgb(10, 10, 10);
+    th_wall_a[0] = gfx_rgb(10, 16, 44);  th_wall_b[0] = gfx_rgb(6, 58, 72);
+    th_wall_a[1] = gfx_rgb(24, 10, 44);  th_wall_b[1] = gfx_rgb(62, 16, 76);
+    th_wall_a[2] = gfx_rgb(6, 32, 20);   th_wall_b[2] = gfx_rgb(10, 62, 40);
+    theme = 0;
+
+    video_probe();
+    if (!video_gem_mode(1024, 768)) {
+        kprintf("[gem] no dispi LFB - staying on the text backend\n");
+        return false;
+    }
+    console_vga_suppress(true);            /* logs -> serial only now   */
+    sh_head = sh_count = sh_len = 0;
+    sh_push("Gem shell v2 - type help");
+    gem_desktop_repaint();
+
+    cur_x = video_width() / 2;
+    cur_y = video_height() / 2;
+    cur_dx = cur_x;
+    cur_dy = cur_y;
+    cur_drawn = false;
+    cur_moved = false;
+    click_pending = false;
+    prev_buttons = 0;
+    gem_ready = true;                      /* BEFORE the first draw     */
+    if (!cursor_trail_selftest() || !cursor_move_selftest()) {
+        gem_ready = false;
+        console_vga_suppress(false);
+        video_text_mode();
+        return false;
+    }
+    cur_x = video_width() / 2;             /* the selftests moved it;   */
+    cur_y = video_height() / 2;            /* park the pointer centred  */
+    cur_drawn = false;
+    cur_moved = false;
+    if (mouse_present()) {
+        mouse_set_listener(gem_mouse_irq);
+        gem_mouse_listener_set = true;
+        cursor_paint();                    /* pointer visible at once   */
+    }
+
+    tcb_t *t = thread_create("gem", gem_thread, 0, 0);
+    thread_launch(t);
+    kprintf("[gem] desktop online 1024x768x32 - clicks %s\n",
+            mouse_present() ? "routed" : "absent");
+    return true;
+}

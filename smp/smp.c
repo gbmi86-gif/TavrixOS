@@ -8,6 +8,7 @@
 #include "smp/smp.h"
 #include "acpi/acpi.h"
 #include "apic/apic.h"
+#include "gdt/gdt.h"
 #include "idt/idt.h"
 #include "scheduler/scheduler.h"
 #include "time/timer.h"
@@ -50,13 +51,15 @@ void ap_main(void);
 void ap_main(void) {
     apic_ap_online();
     idt_ap_attach();            /* first! own IDTR before ANY interrupt */
+    gdt_init_cpu(smp_cpu_index());  /* BUG-030: own GDT+TSS - ring-3 tasks
+                                       are now safe to run on this core */
     apic_ap_timer_mask();       /* ticks arrive as broadcast IPIs instead */
 
     /* diagnostic: verify this core's LAPIC timer actually counts and
      * delivers - read back the registers and wait for the first IRQ0 */
     __atomic_add_fetch(&aps_online, 1u, __ATOMIC_SEQ_CST);
-    for (volatile uint32_t i = 0; i < 2000000u; i++)
-        cpu_relax();                        /* ~a few ms of counting */
+    for (volatile uint32_t i = 0; i < 100000u; i++)
+        cpu_relax();                        /* short settle; TCG is slow */
     uint32_t myidx = smp_cpu_index();
     (void)myidx;
 

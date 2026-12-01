@@ -13,6 +13,7 @@
 #include "cpu/cpu.h"
 #include "kernel/string.h"
 #include "kprintf.h"
+#include "../cpu/spinlock.h"
 
 #define RECUR_IDX 510u
 
@@ -163,7 +164,7 @@ bool page_remap_flags(uint64_t vaddr, uint64_t flags) {
 /* scratch slot inside the current PML4 used to zero new roots */
 #define PML4_SCRATCH 385u
 
-uint64_t page_new_pml4(void) {
+static uint64_t page_new_pml4_impl(void) {
     uint64_t frame = pmm_alloc();
     if (!frame)
         return 0;
@@ -184,6 +185,20 @@ uint64_t page_new_pml4(void) {
     return frame;
 }
 
+uint64_t page_new_pml4(void) {
+    /* BUG-024b: PML4_SCRATCH is a global slot in the CURRENT tables -
+     * a preemption between linking the new root and clearing it lets a
+     * concurrent process_create point the scratch at ITS frame, and
+     * our zero-loop then trashes its live tables. Hold the same
+     * root-construction lock as page_new_pml4_user, irq-off. */
+    uint64_t fl = irq_save();
+    spin_lock(&page_window_lock);
+    uint64_t r = page_new_pml4_impl();
+    spin_unlock(&page_window_lock);
+    irq_restore(fl);
+    return r;
+}
+
 /* frame staging helpers: reach an arbitrary physical frame through the
  * dedicated copy window (PAGE_COPY_VA, PML4[400]) in the CURRENT space.
  * Every step uses only the proven page_map/page_unmap primitives. */
@@ -195,13 +210,21 @@ static void frame_release(void) {
     page_unmap(PAGE_COPY_VA);
 }
 
+/* BUG-024: global page-construction state must never be touched under
+ * preemption: (a) the copy window is a GLOBAL scratch slot whose leaf
+ * PTE is SHARED across address spaces (PML4[400] is copied into every
+ * new root) - concurrent users overwrite each other's frames; (b)
+ * PML4_SCRATCH is likewise global. All users hold this lock with
+ * interrupts off, so a holder can never be preempted. */
+spinlock_t page_window_lock;
+
 /* fork/exec roots: like page_new_pml4 but the caller inherits NO user
  * mappings. The low half is rebuilt as: copy of the parent's low PDPT
  * (identity + VGA + LAPIC/IOAPIC MMIO stay visible to the kernel while
  * running under this CR3) with the 0-1GB PD deep-copied and its user
  * window (VA 0x10000000-0x12000000 -> PD entries 128..143) blanked, so
  * no sibling program's pages leak into the new space. */
-uint64_t page_new_pml4_user(void) {
+static uint64_t page_new_pml4_user_impl(void) {
     uint64_t root     = pmm_alloc();
     uint64_t low_pdpt = pmm_alloc();
     uint64_t pd0      = pmm_alloc();
@@ -261,6 +284,18 @@ fail:
     return 0;
 }
 
+uint64_t page_new_pml4_user(void) {
+    /* irq-off hold: a preempted holder would deadlock an irq-off fork
+     * gate spinning on this lock (single cpu) - the window work is a
+     * few 4 KiB copies, microseconds */
+    uint64_t fl = irq_save();
+    spin_lock(&page_window_lock);
+    uint64_t r = page_new_pml4_user_impl();
+    spin_unlock(&page_window_lock);
+    irq_restore(fl);
+    return r;
+}
+
 /* map a page into an ARBITRARY address space root. The scratch-slot
  * rent-and-walk trick turned out to be untrustworthy on real hardware
  * here (the recursive walk disagreed with its own software reads), so
@@ -276,9 +311,15 @@ bool page_map_into(uint64_t root_phys, uint64_t vaddr, uint64_t paddr,
     uint64_t prev = page_current_pml4();
     if (prev == root_phys)
         return page_map(vaddr, paddr, flags);
+    /* BUG-022: interrupts must stay off while CR3 points at foreign
+     * tables - a timer preemption in this window would switch tasks
+     * and restore the caller's CR3 on resume, so page_map below would
+     * silently write into the caller's tables instead of root_phys */
+    uint64_t irqfl = irq_save();
     page_switch_pml4(root_phys);
     bool ok = page_map(vaddr, paddr, flags);
     page_switch_pml4(prev);
+    irq_restore(irqfl);
     return ok;
 }
 

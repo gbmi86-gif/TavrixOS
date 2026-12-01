@@ -7,6 +7,8 @@
 #include "kprintf.h"
 #include "kernel/kernel.h"
 #include "cpu/cpu.h"
+#include "../threads/threads.h"
+#include "../scheduler/scheduler.h"
 #include "io/io.h"
 
 typedef struct {
@@ -125,9 +127,23 @@ void isr_dispatch(isr_frame_t *f) {
                 (unsigned long long)f->cs, (unsigned long long)f->ss,
                 (unsigned long long)f->rflags,
                 (unsigned long long)f->ds, (unsigned long long)f->es);
-        {   /* raw stack window at the frame: return chain of the fault */
+        {   /* BUG-029 forensics: name the running TCB so a corrupt
+             * context is traceable to its owner and stack allocation */
+            extern tcb_t *sched_current(void);
+            tcb_t *curt = sched_current();
+            if (curt)
+                kprintf("[idt] current tcb=%s id=%llu ksp=%p stack=[%p,%p)\n",
+                        curt->name, (unsigned long long)curt->id,
+                        (void *)(uintptr_t)curt->ksp,
+                        (void *)(uintptr_t)curt->stack,
+                        (void *)(uintptr_t)(curt->stack + curt->stack_size));
+        }
+        {   /* raw stack window at the frame: return chain of the fault;
+             * covers the high-kernel image AND the heap window where the
+             * thread kernel stacks live (0xffffc00000000000 + 32 MB) */
             uint64_t sp = f->rsp & ~(uint64_t)7;
-            if (sp >= 0xFFFFFFFF80000000ull && sp < 0xFFFFFFFF81000000ull) {
+            if ((sp >= 0xFFFFFFFF80000000ull && sp < 0xFFFFFFFF81000000ull) ||
+                (sp >= 0xffffc00000000000ull && sp < 0xffffc00200000000ull)) {
                 const volatile uint64_t *q = (const volatile uint64_t *)sp;
                 kprintf("[idt] stack@rsp:");
                 for (int i = 0; i < 8; i++)

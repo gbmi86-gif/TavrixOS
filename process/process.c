@@ -10,10 +10,12 @@
 #include "kernel/string.h"
 #include "kernel/kernel.h"
 #include "kprintf.h"
+#include "../cpu/spinlock.h"
 
 static slab_cache_t g_proc_cache;
 static process_t   *procs;
 static uint64_t     next_pid;
+static spinlock_t   proc_lock;        /* BUG-027: id alloc + list publish */
 
 void process_init(void) {
     slab_create(&g_proc_cache, "process", sizeof(process_t));
@@ -27,15 +29,24 @@ process_t *process_create(const char *name) {
         return 0;
     memset(p, 0, sizeof(*p));
     strncpy(p->name, name, PROCESS_NAME_MAX - 1);
+    /* BUG-027: two concurrent creators (fork gate + uload spawn) used
+       to race the unlocked next_pid++ (duplicate pids) and the list
+       prepend (a process silently lost from every scan -> waitpid
+       waits forever). Lock order: proc_lock -> window_lock -> pmm. */
+    uint64_t fl = spin_lock_irqsave(&proc_lock);
     p->id = next_pid++;
+    p->next = procs;
+    procs = p;
+    spin_unlock_irqrestore(&proc_lock, fl);
     /* fresh address space with the kernel halves already mapped */
     p->pml4_phys = page_new_pml4();
     if (!p->pml4_phys) {
+        fl = spin_lock_irqsave(&proc_lock);
+        procs = p->next;               /* unpublish before freeing */
+        spin_unlock_irqrestore(&proc_lock, fl);
         slab_free(&g_proc_cache, p);
         return 0;
     }
-    p->next = procs;
-    procs = p;
     return p;
 }
 
