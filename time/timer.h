@@ -15,6 +15,7 @@ uint64_t   timer_ticks(void);             /* raw tick counter          */
 uint64_t   timer_ms(void);                /* milliseconds since boot   */
 uint64_t   timer_us_approx(void);
 uint32_t   timer_irq0_count(uint32_t cpu);/* diagnostic: IRQ0s per core */
+uint32_t   timer_pit_divisor(void);     /* live ch0 reload value (pit.c) */
 
 timer_id_t timer_add_periodic(uint32_t period_ms, timer_cb_t cb, void *arg);
 timer_id_t timer_add_oneshot(uint32_t delay_ms, timer_cb_t cb, void *arg);

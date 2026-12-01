@@ -306,3 +306,72 @@
 - متن welcome/notes به‌روز شد: «Drag windows by their title bar».
 - رگرسیون: 1cpu=27/0، 2cpu=26/0، 3cpu=26/0 — صفر پنیک؛ کرنل 139392 بایت.
   E2E: یک فلش، صفر پیکسل stale، میان‌برها زنده.
+
+## 0.12.3 — 2026-12-01 (BUG-035 — خون‌ریزی متن زنده روی پنجره‌ها)
+
+- BUG-035 فیکس شد (از اسکرین‌شات واقعی کاربر پیدا شد): redraw per-second
+  خط آمار welcome و خط وضعیت نوار بالا با چک win_over حالا وقتی پنجره‌ای
+  روی ناحیه‌شان درگ شده، رسم را رد می‌کنند — دیگر متن زنده روی شل/تست/درباره
+  نمی‌نشیند؛ جزئیات در docs/BUGS.fa.md.
+- رگرسیون: 1cpu=27/0، 2cpu=26/0، 3cpu=26/0؛ E2E سبز (یک فلش، صفر stale).
+  کرنل 139584 بایت.
+
+## 0.13.0 — 2026-12-01 (الگوبرداری از پروتوتایپ‌های کاربر — power + z-order)
+
+- **مدیریت توان** از power.zip اتخاذ و واقعی شد: ماژول kernel/power با
+  `power_shutdown` (ACPI S5 از روی FACP parse + fallback PIIX4)،
+  `power_reboot` (RESET_REG از FACP → 0xCF9 → 8042) و `power_halt`.
+  acpi/acpi.c حالا FACP را هم از RSDT/XSDT بیرون می‌کشد (pm1a_cnt/evt +
+  reset register با چک طول جدول). دستورهای جدید شل گم: `reboot`،
+  `shutdown`، `poweroff`، `halt`. دستور «never return» اند.
+- **MCE (vector 18)**: handler الگوبرداری‌شده از power_callback.c ثبت شد —
+  forensics + halt تمیز؛ MCE ماسک می‌ماند تا firmware فعال کند.
+- **z-order پنجره‌ها** از الگوی window_manager.c پکیج gui: هر پنجره z دارد،
+  کلیک روی بدنه/عنوان raise می‌کند (topmost-at هیت‌تست)، X با occlusion
+  صحیح، باز کردن از taskbar/کیبورد به بالا می‌آید، رسم با sort پایدار.
+  سلف‌تست drag حالا raise را هم چک می‌کند: «window moved +120,+80,
+  z raised, clicks routed».
+- جزئیات کامل اتخاذ/رد شدن: docs/ADOPTION.fa.md.
+- کرنل 142464 بایت؛ E2E power: ریبوت واقعی (بنر دوم) + خاموشی واقعی
+  (خروج QEMU با ACPI S5).
+
+- کشف E2E: FADT واقعی QEMU 10 بلوک‌های IO را ۱۶ بایت قبل از آفست‌های spec
+  می‌نویسد و RESET_REG در rev-1 ندارد → facp_parse حالا fallback اسکن جفت
+  (evt, evt+4) دارد (0x600/0x604 پیدا شد)؛ مسیر ریبوت از 0xCF9/8042، مسیر
+  خاموشی از PM1a_CNT=0x604. گزارش کامل: docs/ADOPTION.fa.md.
+- نتایج نهایی 0.13.0: E2E-POWER سبز (ریبوت واقعی + خروج واقعی QEMU)،
+  E2E-TRAIL سبز (یک فلش، صفر stale)، رگرسیون 1/2/3 هسته سبز.
+
+## 0.14.0 — 2026-12-01 (الگوبرداری دوم — other.zip: زیرسیستم HPET)
+
+- **HPET**: acpi.c جدول HPET را می‌خواند (GAS در آفست ۴۰ — از دامپ واقعی
+  فیکس شد)؛ درایور time/hpet با map با PCD در پنجره‌ی APIC، caps log و
+  hpet_ns() یکنواخت. زیرسیستم جدیدِ زمان پرتفصیل.
+- **time/pit**: خواندن زنده‌ی شمارنده ch0 بدون reprogram + pit_wait_ms با
+  حساب reload درست (باگ uint32-wrap توسط خود سلف‌تست پیدا شد).
+- سلف‌تست «timer hpet monotonic + api sanity» — جمع: ۲۸ پاس.
+- کوئریک TCG مستند شد: port-spin گست، i8254 را منجمد می‌خواند (فقط گزارش).
+- کرنل 144576 بایت.
+
+## 0.15.0 — 2026-12-01 (نقشه‌ی راه: AHCI واقعی + رفع بیلد CMake)
+
+- **رفع بیلد CMake**: سه فایل گم‌شده (kernel/power/power.c، time/hpet.c،
+  time/pit.c) به KERNEL_SOURCES اضافه شد — خطاهای undefined reference به
+  power/hpet/pit ریشه‌کن شد؛ هشدار RWX با ‎-Wl,--no-warn-rwx-segments در هر
+  دو بیلد (مستقیم و CMake) خاموش شد و هر دو بیلد از صفر بازتأیید شدند.
+- **AHCI واقعی** (الگوی ahci_driver.c پروتوتایپ، بازنویسی روی زیرساخت خودمان):
+  probe کلاس 0106، خواندن BAR5 از config space با pci_conf_read جدید، map HBA
+  با PCD، bring-up پورت (توقف موتورها، SUD، COMRESET، FRE)، IDENTIFY با FIS
+  H2D از طریق اسلات صفر، مسیر DMA با PRDT برای READ/WRITE DMA EXT (تا ۸ سکتور
+  در هر فرمان)، چانک‌بندی داخلی.
+- **سلف‌تست متقاطع storage**: خواندن AHCI DMA باید با ATA PIO روی همان
+  LBAها یکی باشد + راندترپ write/readback/restore در LBA8 — بدون دیسک AHCI
+  = SKIP صادقانه.
+- **یافته‌های QEMU ثبت‌شده در کد** (قابل استفاده برای هر درایور آینده):
+  GHC بیت۳۱=AE و بیت۰=HR (ست‌کردن HR کل کنترلر را در ریست نگه می‌داشت)؛
+  QEMU بیت‌های CMD را نسبت به spec جابه‌جا تعریف کرده (FIS_RX=bit4،
+  FIS_ON=bit14، LIST_ON=bit15) — ماسک‌ها دوپلتفته شدند؛ چیدمان هدر فرمان:
+  CFL در ۱۶ بیت پایین DWORD0 و PRDTL در بالا (برعکس‌نوشتن با BADCFL رد
+  می‌شد)؛ بایت‌های FIS H2D: ‎[0]=0x27، C در bit7 بایت دوم، فرمان در [2]،
+  device در [7]، شمارنده در [12] (با دامپ FIS خود SeaBIOS تأیید شد).
+- کرنل ~150KB؛ جمع سلف‌تست‌ها: ۲۹ پاس.

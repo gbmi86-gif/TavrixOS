@@ -156,6 +156,89 @@ static void madt_parse(acpi_hdr_t *h) {
     }
 }
 
+/* ---- FACP (FADT) parse: the fields the power module needs ----
+ * Offsets per the ACPI spec (PM1a_CNT 0x50, RESET_REG GAS 0x84,
+ * RESET_VALUE 0x90); every field is length-gated so an ACPI 1.0 table
+ * without the reset register simply reports it absent. */
+
+static acpi_fadt_info_t fadt_info;
+
+static void facp_parse(acpi_hdr_t *h) {
+    uint8_t *t = (uint8_t *)h;
+    if (h->length < 0x58)
+        return;                            /* too short for PM1 blocks  */
+    memset(&fadt_info, 0, sizeof(fadt_info));
+    fadt_info.facp_found = true;
+    fadt_info.pm1a_evt    = (uint16_t)*(uint32_t *)(t + 0x48);
+    fadt_info.pm1a_cnt    = (uint16_t)*(uint32_t *)(t + 0x50);
+    fadt_info.pm1_cnt_len = t[0x32];
+    if (h->length >= 0x91) {
+        uint8_t space = t[0x84];           /* RESET_REG GAS space id    */
+        uint64_t addr = *(uint64_t *)(t + 0x88);
+        if (space == 1 && addr != 0 && addr < 0x10000) {
+            fadt_info.reset_supported = true;
+            fadt_info.reset_port = (uint16_t)addr;
+            fadt_info.reset_val  = t[0x90];
+        }
+    }
+    /* Some firmware (QEMU 10's ACPI 1.0 pc table, measured live) lays
+     * the IO blocks 16 bytes below the spec offsets, so the pair read
+     * above is not self-consistent (evt=0 while cnt is a lone port).
+     * Fallback: collect the plausible io-port fields and match an
+     * (evt, evt+4) pair anywhere in the table - that found 0x600/0x604
+     * on the machine that produced this header. */
+    if (!fadt_info.pm1a_evt || !fadt_info.pm1a_cnt ||
+        fadt_info.pm1a_cnt != fadt_info.pm1a_evt + 4) {
+        uint16_t cands[16];
+        int n = 0;
+        for (uint32_t o = 0x2C; o + 4 <= h->length && n < 16; o += 4) {
+            uint32_t a = *(uint32_t *)(t + o);
+            if (a >= 0x400 && a < 0x10000)
+                cands[n++] = (uint16_t)a;
+        }
+        for (int i = 0; i < n &&
+             fadt_info.pm1a_cnt != fadt_info.pm1a_evt + 4; i++)
+            for (int j = 0; j < n; j++)
+                if (cands[j] == cands[i] + 4) {
+                    fadt_info.pm1a_evt = cands[i];
+                    fadt_info.pm1a_cnt = cands[j];
+                    break;
+                }
+    }
+    kprintf("[acpi] FACP: pm1a_evt=0x%x pm1a_cnt=0x%x cnt_len=%u reset=%s",
+            fadt_info.pm1a_evt, fadt_info.pm1a_cnt, fadt_info.pm1_cnt_len,
+            fadt_info.reset_supported ? "yes" : "no");
+    if (fadt_info.reset_supported)
+        kprintf(" io:0x%x val=0x%x", fadt_info.reset_port,
+                fadt_info.reset_val);
+    kprintf("\n");
+}
+
+/* ---- HPET table parse: the first event timer block's MMIO base ----
+ * Layout: 36-byte SDT header, then the 4-byte event timer block ID at
+ * offset 36, then the 12-byte GAS at offset 40 (system memory),
+ * then sequence/min-tick. Length-gated. (The first cut read the GAS at
+ * 36 and saw "space 1, addr fed0000000000000" - the block ID bytes
+ * shifted everything: the live table put it right, trust the dump.) */
+
+static acpi_hpet_info_t hpet_info;
+
+static void hpet_parse(acpi_hdr_t *h) {
+    uint8_t *t = (uint8_t *)h;
+    if (h->length < 56)
+        return;
+    uint8_t  space = t[40];                /* GAS after the 4-byte ID    */
+    uint64_t addr  = *(uint64_t *)(t + 44);
+    if (space != 0 || addr == 0) {         /* 0 = system memory          */
+        kprintf("[acpi] HPET table unusable: space %u addr %llx\n",
+                space, (unsigned long long)addr);
+        return;
+    }
+    hpet_info.hpet_found = true;
+    hpet_info.base_paddr = addr;
+    kprintf("[acpi] HPET table: base 0x%llx\n", (unsigned long long)addr);
+}
+
 /* ---- root table walk: follow every entry, keep the MADT ---- */
 
 static void root_walk(uint64_t paddr, const char *sig) {
@@ -179,6 +262,10 @@ static void root_walk(uint64_t paddr, const char *sig) {
             continue;
         if (sig_is(h, "APIC"))
             madt_parse(h);
+        else if (sig_is(h, "FACP"))
+            facp_parse(h);
+        else if (sig_is(h, "HPET"))
+            hpet_parse(h);
     }
 }
 
@@ -199,6 +286,10 @@ bool acpi_init(void) {
 }
 
 const acpi_madt_info_t *acpi_madt(void) { return &madt_info; }
+
+const acpi_fadt_info_t *acpi_fadt(void) { return &fadt_info; }
+
+const acpi_hpet_info_t *acpi_hpet(void) { return &hpet_info; }
 
 uint32_t acpi_gsi_for_isa(uint8_t isa_irq) {
     for (uint32_t i = 0; i < madt_info.iso_count; i++)

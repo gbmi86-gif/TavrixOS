@@ -57,3 +57,8 @@ void pci_scan(void) {
                 pci_add(slot, f);
     }
 }
+
+/* exported: BAR5-style multi-BAR devices read their own config space */
+uint32_t pci_conf_read(uint8_t slot, uint8_t func, uint8_t off) {
+    return pci_conf(slot, func, off);
+}

@@ -98,3 +98,18 @@ docs/        همین مستندات + screenshots/
 - **تست‌های خود کرنل** (دو فاز، روی ماشین هدف): فاز ۱ boot-context (string/mem، pmm، vmm، heap، slab، crypto core، ed25519، ack+uuid، pmitc pack، rtc، cpuid، ماوس، ramfs، diskfs، smp) و فاز ۲ threaded (fair-share scheduler، pmitc end-to-end، integrity، process/session/group). خلاصه‌ی grep-پسند: `--- verdict: 19 passed, 0 failed ---` و `ALL TESTS PASSED`.
 - **تست بصری ماوس**: `python3 scripts/mouse_visual_test.py` (بوت + تزریق QMP + اسکرین‌داپ + دیف پیکسلی).
 - **چک لِی‌اوت دیسک**: `python3 scripts/verify_layout.py` بعد از هر بیلد.
+
+## موس USB کار می‌کند؟ (بله)
+
+درایور TavrixOS با «موس PS/2 emulated» حرف می‌زند، نه با سخت‌افزار واقعی:
+QEMU حرکت ماوس سمت میزبان (USB، بلوتوث، تاچ‌پد — فرقی نمی‌کند) را از
+SDL/GTK/VNC می‌گیرد و برای مهمان به‌صورت پکت‌های PS/2 روی کانال AUX همان
+i8042 (IRQ12) دوباره تولید می‌کند. به همین دلیل درایور PS/2 ما با هر ماوسی
+که میزبان داشته باشد کار می‌کند — و برای همه‌ی سیستم‌عامل‌های مهمان در QEMU
+این لایه پیش‌فرض است. نرخ نمونه‌برداری هم از 0.12.2 به 200Hz ست می‌شود.
+
+تنها حالتی که به درایور جدید نیاز دارد: پاس‌دادن کنترلر USB واقعی به مهمان
+(`-device qemu-xhci -device usb-tablet` و ...) که آن‌وقت استک USB HID لازم
+است (uhci stub موجود است، HID نه) — در نقشه‌ی راه، ولی تا آن موقع PS/2
+emulated پاسخگو و دقیق است. ضمناً usb-tablet پوینتر مطلق می‌دهد؛ ماوس PS/2
+نسبی — مدل فعلی درایور روی دلتاها بنا شده.
