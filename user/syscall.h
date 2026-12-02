@@ -20,6 +20,9 @@
 #define SYS_GETPID  7   /* -> rax = pid of the owning process             */
 #define SYS_FORK    8   /* duplicate the task: rax = 0 child, pid parent  */
 #define SYS_WAITPID 9   /* rdi=child pid -> rax = exit code (-2 timeout)  */
+#define SYS_CLOCK   10  /* -> rax = monotonic nanoseconds (clock layer)   */
+#define SYS_NET_INFO 11 /* rdi=buf rsi=len -> gw mac/ip + counters, 0/-1  */
+#define SYS_NET_PING 12 /* rdi=timeout_ms -> rax = rtt ms or -1           */
 
 /* stdin plumbing (see syscall.c): the kernel terminal hands the
  * keyboard over ("sh" command), keys flow here, SYS_READ(0) serves

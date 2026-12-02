@@ -18,7 +18,12 @@ SECTIONS {
      * ceil(flat-binary-size) pages and .bss is NOBITS - a page-aligned
      * gap would push .bss onto an unmapped page (BUG-014). The PHDRS
      * split alone keeps the ld RWX warning away. */
-    .text   : { *(.text*) }          :text
+    /* BUG-042: the uload loader starts execution at the base (entry is
+     * reported as base by convention), so _start must be the FIRST text
+     * bytes - a program whose stubs are emitted before _start (several
+     * call sites defeat gcc's static-elimination, pingdemo did exactly
+     * that) jumped into a helper instead. .text.first pins it. */
+    .text   : { KEEP(*(.text.first)) *(.text*) } :text
     .rodata : { *(.rodata*) }        :text
     .data   : { *(.data*) }          :data
     .bss    : { *(.bss*) *(COMMON) } :data

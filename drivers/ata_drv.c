@@ -36,5 +36,6 @@ static bool ata_start(device_t *d) {
 
 driver_t drv_ata = {
     "ata", "ATA PIO primary-master block driver",
-    DCLASS_BLOCK, BUS_LEGACY, ata_probe, ata_start, 0
+    DCLASS_BLOCK, BUS_LEGACY, ata_probe, ata_start, 0,
+    "1.2.0", "blkdev"
 };

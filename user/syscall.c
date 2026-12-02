@@ -21,7 +21,9 @@
 #include "../io/io.h"
 #include "../scheduler/scheduler.h"
 #include "../time/timer.h"
+#include "../time/clock.h"
 #include "../fs/tfsd.h"
+#include "../drivers/net_e1000.h"
 #include "../memory/heap.h"
 #include "../cpu/spinlock.h"
 #include "../kernel/kprintf.h"
@@ -292,6 +294,31 @@ static void syscall_handler(isr_frame_t *f) {
     case SYS_UPTIME:
         g_last_uptime = timer_ms();
         f->rax = g_last_uptime;
+        break;
+    case SYS_NET_INFO: {                   /* 0.20.0: NIC facts to ring 3 */
+        if (!f->rdi || f->rsi < 24) {
+            f->rax = -1;
+            break;
+        }
+        uint8_t *u = (uint8_t *)f->rdi;
+        net_gw_mac(u);                     /* 6 bytes gateway mac        */
+        u[6] = 10; u[7] = 0; u[8] = 0; u[9] = 2;    /* gw  10.0.2.2      */
+        u[10] = 10; u[11] = 0; u[12] = 2; u[13] = 15; /* me 10.0.2.15   */
+        uint32_t tx = net_tx_count(), rx = net_rx_count();
+        kprintf("[netinfo] gw=%02x%02x%02x%02x%02x%02x tx=%u rx=%u\n",
+                u[0], u[1], u[2], u[3], u[4], u[5], tx, rx);
+        u[16] = (uint8_t)tx; u[17] = (uint8_t)(tx >> 8);
+        u[18] = (uint8_t)(tx >> 16); u[19] = (uint8_t)(tx >> 24);
+        u[20] = (uint8_t)rx; u[21] = (uint8_t)(rx >> 8);
+        u[22] = (uint8_t)(rx >> 16); u[23] = (uint8_t)(rx >> 24);
+        f->rax = (long)net_gw_resolved();
+        break;
+    }
+    case SYS_NET_PING:                     /* 0.20.0: one ARP roundtrip  */
+        f->rax = net_gw_ping((uint32_t)f->rdi, (uint16_t)(f->rsi & 0xFFFF));
+        break;
+    case SYS_CLOCK:                        /* 0.18.0: ring-3 clock service */
+        f->rax = (long)clock_now_ns();
         break;
     case SYS_OPEN: {
         char path[TFS_PATH_MAX];

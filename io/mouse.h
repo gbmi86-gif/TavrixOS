@@ -18,7 +18,8 @@ typedef struct {
     int      x, y;
     uint8_t  buttons;         /* live button bits, same layout as flags  */
     uint32_t packets;         /* completed 3-byte packets                */
-    uint32_t resyncs;         /* bytes dropped to regain the sync bit    */
+    uint32_t resyncs;
+    uint32_t last_pkt_ms;              /* timer_ms of the last packet */         /* bytes dropped to regain the sync bit    */
 } mouse_state_t;
 
 typedef void (*mouse_listener_t)(const mouse_event_t *ev);

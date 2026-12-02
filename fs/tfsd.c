@@ -12,6 +12,7 @@
  */
 #include "fs/tfsd.h"
 #include "fs/ata.h"
+#include "drivers/driver.h"
 #include "crypto/crc32.h"
 #include "time/time.h"
 #include "kernel/string.h"
@@ -131,7 +132,7 @@ static bool bwrite(uint32_t block, const uint8_t *src4k) {
     uint32_t lba = blba(block);
     for (uint32_t i = 0; i < TFS_SPB; i++) {
         memcpy(mbuf, src4k + i * 512u, 512);
-        if (!ata_write_sectors(lba + i, 1, mbuf))
+        if (!blk_write(lba + i, 1, mbuf))
             return false;
     }
     return true;
@@ -140,7 +141,7 @@ static bool bwrite(uint32_t block, const uint8_t *src4k) {
 static bool bread(uint32_t block, uint8_t *dst4k) {
     uint32_t lba = blba(block);
     for (uint32_t i = 0; i < TFS_SPB; i++) {
-        if (!ata_read_sectors(lba + i, 1, mbuf))
+        if (!blk_read(lba + i, 1, mbuf))
             return false;
         memcpy(dst4k + i * 512u, mbuf, 512);
     }
@@ -150,9 +151,9 @@ static bool bread(uint32_t block, uint8_t *dst4k) {
 /* write one 512B sector with readback verification (metadata only) */
 static bool wsec_verify(uint32_t lba, const uint8_t *src) {
     memcpy(mbuf, src, 512);
-    if (!ata_write_sectors(lba, 1, mbuf))
+    if (!blk_write(lba, 1, mbuf))
         return false;
-    if (!ata_read_sectors(lba, 1, mbuf))
+    if (!blk_read(lba, 1, mbuf))
         return false;
     if (memcmp(mbuf, src, 512) != 0)
         kprintf("[tfsd] verify: sector %u readback mismatch\n", lba);
@@ -1093,15 +1094,15 @@ bool tfsd_mount(void) {
         return true;
     fresh = false;
     crc32_init();
-    if (!ata_active())
+    if (!blk_count())
         return false;
     fs_start = TFS_START_LBA;
 
     /* superblock: primary, then mirrored copy */
     bool have_sb = false;
-    if (ata_read_sectors(blba(SB_BLOCK), 1, mbuf) && sb_decode(mbuf))
+    if (blk_read(blba(SB_BLOCK), 1, mbuf) && sb_decode(mbuf))
         have_sb = true;
-    else if (ata_read_sectors(blba(SB_MIRROR_BLOCK), 1, mbuf) &&
+    else if (blk_read(blba(SB_MIRROR_BLOCK), 1, mbuf) &&
              sb_decode(mbuf))
         have_sb = true;                  /* mirror wins, primary rebuilt  */
     if (!have_sb) {

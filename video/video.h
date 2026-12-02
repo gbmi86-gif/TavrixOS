@@ -22,6 +22,15 @@ bool    video_gem_mode(uint32_t w, uint32_t h);
 /* leave graphics mode (disable dispi; the text backend stays dark) */
 void    video_text_mode(void);
 
+/* BUG-046: draw the one-line boot status into the LFB (graphics plane) */
+void    video_status_draw(const char *s);
+
+/* BUG-047: unified boot splash - logo + progress bar, 0-100, monotonic */
+void    video_boot_splash(int pct, const char *label);
+
+/* BUG-046b: mirror the panic stop screen onto the LFB (graphics plane) */
+void    video_panic_screen(const char *msg);
+
 bool     video_active(void);
 uint32_t video_width(void);
 uint32_t video_height(void);

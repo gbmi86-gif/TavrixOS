@@ -10,9 +10,11 @@
  * bit7 = leftmost pixel, 16 bytes per glyph (8x16).
  */
 #include "video.h"
+#include "boot_logo.h"
 #include "../io/io.h"
 #include "../drivers/driver.h"
 #include "../memory/page.h"
+#include "../kernel/kernel.h"
 #include "../kernel/kprintf.h"
 #include "../kernel/string.h"
 #include "../ui/font.h"
@@ -119,6 +121,94 @@ bool video_gem_mode(uint32_t w, uint32_t h) {
     kprintf("[video] gem mode %ux%ux32 lfb=%08x mapped at %llx\n",
             w, h, lfb_phys, (unsigned long long)LFB_VA_BASE);
     return true;
+}
+
+/* BUG-046: the boot self-test window must never sit black. QEMU keeps the
+ * visible plane in the last dispi mode while the text buffer renders nowhere,
+ * so the status line goes straight into the LFB (re-asserting the mode after
+ * the selftest's disable). No-dispi machines fall back to vga_boot_status. */
+void video_status_draw(const char *s) {
+    if (!gem_on && !video_gem_mode(640, 480))
+        return;
+    gfx_rect(0, 0, fb_w, 24, 0x101418);
+    gfx_text_on(8, 6, s, 0x8fd3b9, 0x101418);
+}
+
+/* ---- BUG-047: unified boot splash - the user's logo above a real
+ * progress bar, driven by real boot milestones:
+ *   0-10%  self tests          10-40%  OS/userland load
+ *   40-80% desktop creation    80-100% welcome + entering the desktop
+ * Progress is monotonic: later out-of-order calls (a runtime uload_spawn
+ * of a demo program) never drag the bar backwards. ---- */
+static int  splash_pct = -1;
+static char splash_last[32];
+
+static void splash_logo_blit(void) {
+    uint32_t x = (fb_w - BOOT_LOGO_W) / 2;
+    uint32_t y = fb_h * 14 / 100;
+    for (uint32_t r = 0; r < BOOT_LOGO_H; r++) {
+        uint32_t *row = (uint32_t *)((uint8_t *)fb + (y + r) * fb_pitch);
+        for (uint32_t c = 0; c < BOOT_LOGO_W; c++) {
+            uint8_t v = boot_logo_at(r * BOOT_LOGO_W + c);
+            if (v)
+                row[x + c] = boot_logo_pal[v];
+        }
+    }
+}
+
+void video_boot_splash(int pct, const char *label) {
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    if (pct < splash_pct)                   /* monotonic boot progress  */
+        return;
+    if (pct == splash_pct && label &&
+        strncmp(label, splash_last, sizeof(splash_last)) == 0)
+        return;                             /* same frame, no repaint   */
+    if (!gem_on && !video_gem_mode(640, 480))
+        return;
+    splash_pct = pct;
+    strncpy(splash_last, label ? label : "", sizeof(splash_last) - 1);
+    splash_last[sizeof(splash_last) - 1] = 0;
+
+    gfx_clear(0x0A0F16);                    /* deep space blue-black    */
+    splash_logo_blit();
+    uint32_t bw = fb_w * 62 / 100;
+    uint32_t bh = fb_h > 600 ? 24 : 20;
+    uint32_t bx = (fb_w - bw) / 2;
+    uint32_t by = fb_h * 58 / 100;
+    gfx_rect(bx, by, bw, bh, gfx_rgb(0x16, 0x22, 0x36));   /* track     */
+    uint32_t fw = bw * (uint32_t)pct / 100;
+    if (fw)
+        gfx_rect(bx, by, fw, bh, gfx_rgb(0x29, 0xAB, 0xE2));
+    if (fw > 2 && fw < bw - 2)              /* lighter fill head        */
+        gfx_rect(bx + fw - 2, by, 2, bh, gfx_rgb(0x7F, 0xD4, 0xF0));
+    gfx_rect(bx, by, bw, 1, gfx_rgb(0x3A, 0x50, 0x6E));    /* border    */
+    gfx_rect(bx, by + bh - 1, bw, 1, gfx_rgb(0x3A, 0x50, 0x6E));
+    gfx_rect(bx, by, 1, bh, gfx_rgb(0x3A, 0x50, 0x6E));
+    gfx_rect(bx + bw - 1, by, 1, bh, gfx_rgb(0x3A, 0x50, 0x6E));
+    char line[64];
+    ksprintf(line, sizeof(line), "%d%%", pct);
+    gfx_text_on(bx + bw - gfx_text_w(line), by - 24, line,
+                gfx_rgb(0x7F, 0xD4, 0xF0), gfx_rgb(0x0A, 0x0F, 0x16));
+    ksprintf(line, sizeof(line), "%s", label ? label : "");
+    gfx_text_on((fb_w - gfx_text_w(line)) / 2, by + bh + 14, line,
+                gfx_rgb(0xA7, 0xB4, 0xC8), gfx_rgb(0x0A, 0x0F, 0x16));
+    const char *ver = "TavrixOS " TAVRIX_VERSION " - modular kernel";
+    gfx_text_on((fb_w - gfx_text_w(ver)) / 2, fb_h - 30, ver,
+                gfx_rgb(0x4A, 0x5A, 0x72), gfx_rgb(0x0A, 0x0F, 0x16));
+}
+
+/* BUG-046b: the visible plane is usually in the last dispi mode, so a
+ * text-only panic fill is invisible; mirror the stop screen onto the LFB. */
+void video_panic_screen(const char *msg) {
+    if (!gem_on)
+        return;
+    gfx_clear(0x7f1010);                       /* dark red                */
+    char line[96];
+    ksprintf(line, sizeof(line), "KERNEL PANIC: %s", msg);
+    gfx_text_on(24, 200, line, 0xffffff, 0x7f1010);
+    gfx_text_on(24, 232, "system halted - see serial COM1",
+                0xe8c0c0, 0x7f1010);
 }
 
 void video_text_mode(void) {

@@ -14,6 +14,8 @@
 #include "io/mouse.h"
 #include "io/interrupts.h"
 #include "io/io.h"
+#include "../cpu/spinlock.h"
+#include "../time/timer.h"
 
 #define PS2_DATA   0x60
 #define PS2_STATUS 0x64
@@ -89,9 +91,15 @@ static bool aux_expect(uint8_t want) {         /* drain until want or fail  */
 
 /* ---- state ---- */
 
-static volatile mouse_state_t ms = { 320, 200, 0, 0, 0 };
+static volatile mouse_state_t ms = { 320, 200, 0, 0, 0, 0 };
 static mouse_listener_t listener;
 static bool present;
+static spinlock_t dec_lock;            /* BUG-037: IRQ12 re-enters on
+                                        * the other cpu (EOI is sent
+                                        * before the handler), so the
+                                        * static packet builder needs a
+                                        * lock or two cpus corrupt each
+                                        * other's half packets */
 
 bool mouse_present(void) { return present; }
 
@@ -177,12 +185,12 @@ void mouse_init(void) {
     /* without a device the IRQ stays masked and everything is a no-op */
 }
 
-/* called from io/interrupts.c:dispatch on IRQ12 (EOI already sent) */
-void mouse_irq_handler(void) {
+/* one byte through the packet builder (decoder state is locked by the
+ * caller); a full packet updates position/buttons and rings the bell */
+static void mouse_feed(uint8_t b) {
     static uint8_t pkt[3];
     static unsigned have;
 
-    uint8_t b = inb(PS2_DATA);
     if (!(b & 0x08) && have == 0) {
         ms.resyncs++;                      /* lost sync: drop the byte   */
         return;
@@ -200,6 +208,24 @@ void mouse_irq_handler(void) {
     ms.buttons = ev.flags & 0x07;
     __atomic_fetch_add(&ms.x, ev.dx, __ATOMIC_RELAXED);
     __atomic_fetch_sub(&ms.y, ev.dy, __ATOMIC_RELAXED);   /* y up = screen down */
+    ms.last_pkt_ms = (uint32_t)timer_ms();
     if (listener)
         listener(&ev);
+}
+
+/* called from io/interrupts.c:dispatch on IRQ12 (EOI already sent) */
+void mouse_irq_handler(void) {
+    spin_lock(&dec_lock);
+    mouse_feed(inb(PS2_DATA));
+    /* BUG-037: drain queued AUX bytes in the same IRQ - when a thread
+     * hogs the cpus, packets pile up in the 8042 and one-byte-per-IRQ
+     * handling loses them (the pointer freezes, then jumps). AUX bit
+     * keeps keyboard bytes for IRQ1. */
+    for (int i = 0; i < 32; i++) {
+        uint8_t st = inb(PS2_STATUS);
+        if (!(st & ST_OUT_FULL) || !(st & ST_AUX_OUT))
+            break;
+        mouse_feed(inb(PS2_DATA));
+    }
+    spin_unlock(&dec_lock);
 }

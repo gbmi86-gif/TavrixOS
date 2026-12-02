@@ -83,8 +83,6 @@ static void ui_clear(unsigned r, unsigned c, unsigned len, uint8_t attr) {
         ui_cell(r, c + i, attr, ' ');
 }
 
-static unsigned ui_center(unsigned len) { return (COLS - len) / 2; }
-
 /* tiny line builder (no printf path: the UI must not touch serial) */
 static unsigned ui_app(char *b, unsigned off, unsigned cap, const char *s) {
     while (*s && off + 1 < cap)
@@ -121,49 +119,6 @@ static void ui_box(unsigned r, unsigned c, unsigned h, unsigned w, uint8_t a) {
 }
 
 /* ---------------- splash ---------------- */
-
-#define SPL_BOX_R 8
-#define SPL_BOX_C 10
-#define SPL_BOX_H 9
-#define SPL_BOX_W 60
-#define SPL_BAR_W 44
-
-void ui_splash_init(void) {
-    if (!ui_gfx_active())
-        vga_cursor_hide();
-    ui_fill_all(A_SPLASH_BG);
-
-    static const char title[] = "T a v r i x O S";
-    ui_text(3, ui_center(sizeof(title) - 1), A_TITLE, title);
-    static const char sub[] = "the modular x86-64 kernel";
-    ui_text(4, ui_center(sizeof(sub) - 1), A_SUB, sub);
-
-    ui_box(SPL_BOX_R, SPL_BOX_C, SPL_BOX_H, SPL_BOX_W, A_PANEL);
-    static const char booting[] = "TavrixOS " TAVRIX_VERSION " booting";
-    ui_text(SPL_BOX_R + 2, SPL_BOX_C + 2, A_PANEL, booting);
-    static const char logln[] = "console logs -> serial COM1 115200";
-    ui_text(SPL_BOX_R + 6, SPL_BOX_C + 2, A_GRAY, logln);
-
-    static const char foot[] = "(c) 2026 TavrixOS project - self-hosted tests at boot";
-    ui_text(21, ui_center(sizeof(foot) - 1), A_GRAY, foot);
-
-    ui_splash_progress(0, "starting...");
-}
-
-void ui_splash_progress(int pct, const char *label) {
-    ui_clear(SPL_BOX_R + 4, SPL_BOX_C + 2, SPL_BOX_W - 4, A_PANEL);
-    ui_text(SPL_BOX_R + 4, SPL_BOX_C + 2, A_PANEL, label);
-
-    ui_clear(SPL_BOX_R + 6 - 1, SPL_BOX_C + 2, SPL_BOX_W - 4, A_PANEL);
-    /* bar row (inside the box, above the log line) */
-    unsigned br = SPL_BOX_R + 5;
-    if (pct < 0)   pct = 0;
-    if (pct > 100) pct = 100;
-    unsigned fill = (unsigned)pct * SPL_BAR_W / 100;
-    for (unsigned i = 0; i < SPL_BAR_W; i++)
-        ui_cell(br, SPL_BOX_C + 2 + i, i < fill ? A_BAR_FILL : A_BAR_EMPTY,
-                i < fill ? G_BLOCK : G_SHADE);
-}
 
 /* ---------------- desktop ---------------- */
 

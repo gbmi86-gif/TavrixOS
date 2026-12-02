@@ -19,5 +19,6 @@ static bool serial_start(device_t *d) {
 
 driver_t drv_serial = {
     "serial", "COM1 115200 console (io-owned port)",
-    DCLASS_CHAR, BUS_LEGACY, serial_probe, serial_start, 0
+    DCLASS_CHAR, BUS_LEGACY, serial_probe, serial_start, 0,
+    "1.0.0", 0
 };

@@ -61,7 +61,16 @@ struct driver {
     bool      (*probe)(device_t *d);   /* claim this device?            */
     bool      (*start)(device_t *d);   /* bring online                  */
     void      (*stop)(device_t *d);
+    /* 0.19.0 module manifest (pattern from the 1HrL prototype's
+     * driver_loader): every module carries a version and the module
+     * names it needs attached before its own start() may claim a
+     * device. NULL deps = standalone. */
+    const char *mod_ver;
+    const char *mod_deps;        /* comma-separated names, NULL = none */
 };
+
+/* 0.19.0: module report; emit() receives one line per module */
+void drvman_modules_report(void (*emit)(const char *line));
 
 /* ---- driver manager + loader (drvman.c) ---- */
 void     drvman_init(void);              /* register builtins + load  */
@@ -84,6 +93,7 @@ void      devmgr_attach(device_t *d, driver_t *drv);
 /* ---- buses ---- */
 void pci_scan(void);                     /* pci.c: fills PCI devices  */
 uint32_t pci_conf_read(uint8_t slot, uint8_t func, uint8_t off);
+void pci_conf_write(uint8_t slot, uint8_t func, uint8_t off, uint32_t val);
 
 /* ---- block device layer (blkdev.c) ---- */
 typedef struct {
@@ -94,9 +104,15 @@ typedef struct {
 
 bool     blk_register(device_t *d, const blk_ops_t *ops);
 unsigned blk_count(void);
-bool     blk_read(uint32_t lba, uint32_t n, void *buf);
+bool     blk_default(uint32_t idx);        /* retarget default device */
+const char *blk_name(uint32_t idx);
+uint32_t blk_sectors(uint32_t idx);        /* capacity in sectors     */
+bool     blk_read(uint32_t lba, uint32_t n, void *buf);       /* default */
 bool     blk_write(uint32_t lba, uint32_t n, const void *buf);
-void     blk_stats(uint32_t *reads, uint32_t *writes);
+bool     blk_read_at(uint32_t idx, uint32_t lba, uint32_t n, void *buf);
+bool     blk_write_at(uint32_t idx, uint32_t lba, uint32_t n,
+                      const void *buf);
+void     blk_stats(uint32_t *reads, uint32_t *writes);   /* default dev */
 
 /* ---- device tree (devtree.c) ---- */
 void devtree_dump(void (*emit)(const char *)); /* per-line renderer */

@@ -342,9 +342,22 @@ void sched_start(void) {
     main_tcb->stack = 0;            /* uses the boot stack            */
     main_tcb->stack_size = 0;
     g_current[0] = main_tcb;
-    main_tcb->state = THREAD_RUNNING;
-    schedule();                     /* first dispatch; main returns here
-                                       whenever fairness picks it again */
+    /* BUG-039: the old flow set main RUNNING and let schedule()'s
+     * SWITCHING handoff park the boot context, betting on the adopter's
+     * finish_switch to requeue it. One lost adoption on a 2-cpu join -
+     * exactly the user's first boot after "[sched] cpu 1 joined" - left
+     * main invisible to every picker forever: no phase 2, no verdict,
+     * no desktop, a silent black screen while the timer heartbeats kept
+     * printing. Insert main READY up front instead: it is on a queue
+     * from t0, any core's pick can take it, and schedule() below sees
+     * next==prev (frontier-seeded) and keeps the boot context running. */
+    main_tcb->state = THREAD_READY;
+    uint64_t fl = spin_lock_irqsave(&rq_lock);
+    rq_insert(main_tcb);
+    spin_unlock_irqrestore(&rq_lock, fl);
+    schedule();                     /* next==prev keeps the boot context
+                                       running; a tick preemption later
+                                       goes through the normal path */
 }
 
 /* special exit: do NOT re-queue the caller */

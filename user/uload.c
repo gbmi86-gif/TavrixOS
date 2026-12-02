@@ -20,12 +20,13 @@
 #include "../threads/threads.h"
 #include "../kernel/kprintf.h"
 #include "../kernel/string.h"
+#include "../video/video.h"
 
 #define USER_IMG_LBA     0x18000ull      /* byte 48 MiB                    */
 #define ULOAD_SECTORS    32              /* 16 KiB archive cap             */
 #define ULOAD_MAGIC      0x41525654u     /* "TVRA" little-endian           */
 #define ULOAD_VERSION    2
-#define ULOAD_MAX_PROGS  5
+#define ULOAD_MAX_PROGS  8
 #define STACK_BASE       0x11000000ull
 #define STACK_STRIDE     0x100000ull
 #define STACK_PAGES      4               /* 16 KiB per program             */
@@ -132,6 +133,9 @@ static bool uload_spawn_at(uint32_t i) {
                 e->name, (unsigned)e->size,
                 (void *)(uintptr_t)e->entry, (void *)(uintptr_t)e->entry,
                 (unsigned)pr->pml4_phys);
+        /* BUG-047: userland bring-up owns the 10-40% splash segment */
+        video_boot_splash(12 + 28 * (int)(i + 1) / (int)h->count,
+                          "loading OS");
     }
     return true;
 }

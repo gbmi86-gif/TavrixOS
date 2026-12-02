@@ -180,6 +180,18 @@ static bool ahci_rw(uint32_t lba, uint32_t count, void *buf, bool write) {
     return true;
 }
 
+static bool ahci_blk_rd(uint32_t lba, uint32_t n, void *buf) {
+    return ahci_read_sectors(lba, n, buf);
+}
+
+static bool ahci_blk_wr(uint32_t lba, uint32_t n, const void *buf) {
+    return ahci_write_sectors(lba, n, buf);
+}
+
+static blk_ops_t ahci_blk_ops = {
+    ahci_blk_rd, ahci_blk_wr, 0
+};
+
 bool ahci_active(void)          { return port && ahci_nsectors; }
 uint32_t ahci_sectors(void)     { return ahci_nsectors; }
 bool ahci_read_sectors(uint32_t lba, uint32_t count, void *buf) {
@@ -203,6 +215,10 @@ static bool ahci_start(device_t *d) {
                      PGFLAGS))
             return false;
     hba = (volatile uint32_t *)AHCI_HBA_VA;
+    /* DMA drivers own their bus-master bit (QEMU ignores it for AHCI,
+       real HBAs do not) */
+    pci_conf_write(d->slot, d->func, 0x04,
+                   pci_conf_read(d->slot, d->func, 0x04) | 0x7u);
 
     /* enable the HBA (AE is bit 31 - bit 0 is the HBA RESET line, the
        first cut set it and the whole controller stayed in reset with
@@ -302,6 +318,8 @@ static bool ahci_start(device_t *d) {
         return false;
     }
     ahci_nsectors = (uint32_t)(maxlba + 1);
+    ahci_blk_ops.nsectors = ahci_nsectors;
+    blk_register(d, &ahci_blk_ops);
 
     kprintf("[drv] ahci: HBA at %02x:%02x.%u, port %u live, "
             "%u sectors (%u MB) - DMA path verified by selftest\n",
@@ -312,5 +330,6 @@ static bool ahci_start(device_t *d) {
 
 driver_t drv_ahci = {
     "ahci", "AHCI SATA controller (port bring-up + DMA read/write)",
-    DCLASS_STORAGE, BUS_PCI, ahci_probe, ahci_start, 0
+    DCLASS_STORAGE, BUS_PCI, ahci_probe, ahci_start, 0,
+    "1.1.0", "blkdev"
 };

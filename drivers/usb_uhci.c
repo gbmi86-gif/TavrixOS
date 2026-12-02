@@ -23,5 +23,6 @@ static bool usb_start(device_t *d) {
 
 driver_t drv_usb = {
     "usb", "USB host controller skeleton (probe/report)",
-    DCLASS_USB, BUS_PCI, usb_probe, usb_start, 0
+    DCLASS_USB, BUS_PCI, usb_probe, usb_start, 0,
+    "0.9.0", 0
 };
