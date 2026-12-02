@@ -62,3 +62,12 @@ void pci_scan(void) {
 uint32_t pci_conf_read(uint8_t slot, uint8_t func, uint8_t off) {
     return pci_conf(slot, func, off);
 }
+
+/* exported: DMA drivers enable bus-master + memory decoding on their
+ * own device (the e1000 refuses to DMA without the master bit) */
+void pci_conf_write(uint8_t slot, uint8_t func, uint8_t off, uint32_t val) {
+    outl(PCI_CONF_ADDR,
+         0x80000000u | ((uint32_t)slot << 11) | ((uint32_t)func << 8) |
+             (off & 0xFCu));
+    outl(PCI_CONF_DATA, val);
+}

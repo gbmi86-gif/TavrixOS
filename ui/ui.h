@@ -7,8 +7,6 @@
 
 /* splash: full-screen logo + phased progress bar; console logs go to
  * serial while it is on screen (kernel.c sets console_vga_suppress) */
-void ui_splash_init(void);
-void ui_splash_progress(int pct, const char *label);
 
 /* desktop: live status panel; tick refreshes clock/uptime (1 Hz timer
  * callback), key handles the h/s/t keyboard commands, mouse_tick (16 ms

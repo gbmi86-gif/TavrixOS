@@ -66,7 +66,7 @@ void timer_irq_handler(void) {
     {   /* heartbeat diagnostic from the master core (independent of main) */
         static uint32_t diag_beat;
         diag_beat++;
-        if (diag_beat % 1000 == 0 && diag_beat <= 3000) {   /* boot window only */
+        if (diag_beat % 1000 == 0 && diag_beat <= 10000) {  /* boot window only */
             extern uint32_t sched_ipi_count(uint32_t cpu);
             kprintf("[diag] t=%llums ncpu=%u irq0/ipi:", (unsigned long long)timer_ms(),
                     smp_cpu_count());
@@ -76,8 +76,16 @@ void timer_irq_handler(void) {
         }
     }
     uint64_t now = __atomic_load_n(&ticks, __ATOMIC_RELAXED);
+    /* BUG-040: callbacks used to run under spin_lock_irqsave(&table_lock)
+     * - a slow callback (or one touching another lock) froze the master
+     * core with IRQs off inside the tick handler. Collect the expired
+     * entries under the lock (deadline bookkeeping included), then run
+     * them unlocked; a cancel racing between unlock and fire runs the
+     * callback once more - harmless, one-shot. */
+    timer_entry_t *fire[8];
+    uint32_t nfire = 0;
     uint64_t fl = spin_lock_irqsave(&table_lock);
-    for (int i = 0; i < MAX_TIMERS; i++) {
+    for (int i = 0; i < MAX_TIMERS && nfire < 8; i++) {
         timer_entry_t *t = &timers[i];
         if (!t->used || now < t->deadline)
             continue;
@@ -85,9 +93,11 @@ void timer_irq_handler(void) {
             t->deadline = now + t->period_ms;
         else
             t->used = false;
-        t->cb(t->arg);
+        fire[nfire++] = t;
     }
     spin_unlock_irqrestore(&table_lock, fl);
+    for (uint32_t i = 0; i < nfire; i++)
+        fire[i]->cb(fire[i]->arg);
 }
 
 void timer_init(void) {

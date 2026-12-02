@@ -11,8 +11,10 @@
 #include "idt/idt.h"
 #include "power/power.h"
 #include "time/hpet.h"
+#include "time/clock.h"
 #include "io/interrupts.h"
 #include "io/io.h"
+#include "video/video.h"
 #include "io/mouse.h"
 #include "fs/ata.h"
 #include "fs/ramfs.h"
@@ -49,8 +51,13 @@ void kernel_panic(const char *msg) {
     cli();
     serial_init();                   /* panic must reach the serial log */
     kprintf("\n!!! KERNEL PANIC: %s !!!\n", msg);
-    vga_set_color(0x0C, 0x00);
-    kprintf("system halted\n");
+    console_vga_suppress(false);     /* BUG-046b: a silent black screen reads
+                                        as a hang - panic must be visible  */
+    vga_fill_all(0x4F);              /* white-on-red stop screen           */
+    vga_set_color(0x0F, 0x04);
+    kprintf("\n\n  KERNEL PANIC: %s\n\n  system halted - see serial COM1\n",
+            msg);
+    video_panic_screen(msg);         /* the visible plane is usually graphics */
     for (;;)
         hlt();
 }
@@ -72,7 +79,6 @@ void kmain(bootinfo_t *bi_phys) {
                     g_bootinfo.fb_height, g_bootinfo.fb_pitch);
 
     console_init();
-    ui_splash_init();                    /* logo + progress bar on VGA    */
     console_vga_suppress(true);          /* boot logs -> serial only      */
     kprintf("TavrixOS %s (x86-64) modular kernel\n", TAVRIX_VERSION);
     kprintf("[boot] kernel %llu bytes at phys %p, media=%s block=%u\n",
@@ -80,13 +86,11 @@ void kmain(bootinfo_t *bi_phys) {
             (void *)(uintptr_t)g_bootinfo.kernel_phys,
             g_bootinfo.media_type == BOOT_MEDIA_CDROM ? "cdrom" : "hdd",
             g_bootinfo.block_size);
-    ui_splash_progress(15, "boot handoff");
 
     cpu_init();
     kprintf("[cpu] %s family %u model %u cores %u | %s\n",
             cpu_info()->vendor, cpu_info()->family, cpu_info()->model,
             cpu_info()->cores, cpu_features_str());
-    ui_splash_progress(25, "cpu state");
 
     gdt_init();
     idt_init();
@@ -94,21 +98,18 @@ void kmain(bootinfo_t *bi_phys) {
     interrupts_init();
     idt_register_handler(SCHED_IPI_VECTOR, sched_ipi_handler);   /* SMP tick */
     kprintf("[gdt] loaded (user segments + TSS ready), [idt] 256 gates, [pic] remapped\n");
-    ui_splash_progress(35, "interrupt tables");
 
     pmm_init(g_memmap, count, g_bootinfo.kernel_phys);
     kprintf("[pmm] %llu/%llu frames free (%llu MB)\n",
             (unsigned long long)pmm_free_frames(),
             (unsigned long long)pmm_total_frames(),
             (unsigned long long)pmm_free_frames() * 4 / 1024);
-    ui_splash_progress(45, "physical memory");
 
     vmm_init();
     heap_init();
     slab_init();
     kprintf("[vmm] recursive map + heap %u MB mapped\n",
             (unsigned)(KERNEL_HEAP_SIZE / (1024 * 1024)));
-    ui_splash_progress(55, "virtual memory + heap");
 
     threads_init();
     process_init();
@@ -117,7 +118,6 @@ void kmain(bootinfo_t *bi_phys) {
     pmitc_init();
     crypto_init();
     kprintf("[ipc] pmitc pack/messenger/uuid/track/crc32 ready, [crypto] sha256 sha512 ed25519 ready\n");
-    ui_splash_progress(65, "ipc + crypto");
 
     /* firmware tables before anything depends on them; failure is not
        fatal - the legacy PIC path remains fully operational */
@@ -131,10 +131,10 @@ void kmain(bootinfo_t *bi_phys) {
     }
     power_init();                          /* FACP capabilities log     */
     power_register_handlers();             /* vector 18 machine check   */
-    ui_splash_progress(75, "ACPI tables");
 
     time_init();
     hpet_init();                           /* high-res counter (if ACPI HPET) */
+    clock_init();                          /* uniform time API (0.18.0) */
     {
         rtc_time_t t;
         time_get(&t);
@@ -143,31 +143,30 @@ void kmain(bootinfo_t *bi_phys) {
         kprintf("[time] RTC %04u-%02u-%02u %02u:%02u:%02u (unix %s)\n",
                 t.year, t.month, t.day, t.hour, t.minute, t.second, buf);
     }
-    ui_splash_progress(80, "real-time clock");
 
     timer_init();
     timer_set_tick_handler(sched_tick);
     kprintf("[timer] PIT at %u Hz\n", TIMER_FREQ_HZ);
-    ui_splash_progress(85, "timer subsystem");
 
     kbd_init();
     mouse_init();
     kprintf("[io] serial COM1 + VGA 80x25 + keyboard IRQ1%s\n",
             mouse_present() ? " + PS/2 mouse IRQ12" : " (no PS/2 mouse)");
-    ui_splash_progress(90, "console drivers");
 
     ramfs_init();                        /* unit-test backend stays ready */
     ata_init();                          /* first block device: ATA PIO  */
     kprintf("[fs] ata: %s (%u sectors)\n",
             ata_active() ? "primary master LBA disk" : "no disk",
             ata_sectors());
+
+    drvman_init();                       /* buses, drivers, block layer */
+
+    /* the store mounts from the block layer, so it must wait until the
+       drivers have registered their disks (tfsd mounts via blk_* -
+       ata0 on this board, ahci0 wherever a controller exists) */
     store_init();                        /* TavrixFS on disk, ramfs fallback */
     kprintf("[fs] store: %s, %u entries, %u B used\n",
             store_backend(), store_count(), store_used_bytes());
-    ui_splash_progress(95, "filesystem");
-
-    drvman_init();                       /* buses, drivers, block layer */
-    ui_splash_progress(96, "drivers");
 
     /* interrupts on from here: the APIC calibration below measures the PIT
        tick source, and the pre-scheduler self tests sleep on timer_ms().
@@ -189,7 +188,6 @@ void kmain(bootinfo_t *bi_phys) {
     } else {
         kprintf("[apic] migration declined - tick stays on PIT/PIC\n");
     }
-    ui_splash_progress(96, "APIC migration");
 
     /* bring the secondary cores up from the MADT list (INIT/SIPI); they
        enable their LAPIC and park until the SMP scheduler lands */
@@ -199,14 +197,12 @@ void kmain(bootinfo_t *bi_phys) {
     } else {
         kprintf("[smp] single-cpu boot\n");
     }
-    ui_splash_progress(98, "SMP bring-up");
 
     tests_run_pre_sched();                 /* synchronous self tests */
 
     sched_init();
     tests_launch();                        /* create scheduler test threads */
     sti();
-    ui_splash_progress(100, "running self tests");
     kprintf("[sched] fair-share (vruntime/weight) scheduler online\n");
     /* release the parked APs into the fairness queue: each core already
        runs its own LAPIC tick stream and enters sched_ap_enter on the

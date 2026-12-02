@@ -18,5 +18,6 @@ static bool monitor_start(device_t *d) {
 
 driver_t drv_monitor = {
     "monitor", "VGA 80x25 text display (ui-owned)",
-    DCLASS_DISPLAY, BUS_LEGACY, monitor_probe, monitor_start, 0
+    DCLASS_DISPLAY, BUS_LEGACY, monitor_probe, monitor_start, 0,
+    "1.0.0", 0
 };

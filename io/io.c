@@ -101,6 +101,21 @@ void vga_write(const char *s) {
 
 void vga_get_cursor(size_t *row, size_t *col) { *row = vga_row; *col = vga_col; }
 
+/* BUG-046: since the text splash removal the self-test window sat as a fully
+ * black screen and users read it as a silent panic. One live status line drawn
+ * straight into VGA text memory, independent of vga_suppress; GEM replaces it
+ * when the graphics splash takes over. */
+void vga_boot_status(const char *s) {
+    static bool wiped;
+    if (!wiped) { vga_fill_all(0x00); vga_cursor_hide(); wiped = true; }
+    for (unsigned c = 0; c < VGA_COLS; c++)
+        vga_cell_at(0, c, 0x07, ' ');
+    vga_cell_at(0, 0, 0x0E, '*');        /* amber marker */
+    unsigned c = 2;
+    while (*s && c < VGA_COLS - 1)
+        vga_cell_at(0, c++, 0x07, *s++);
+}
+
 /* ---------------- keyboard ---------------- */
 /* translated set-1 scancodes for a US layout (printable subset) */
 static const char kbd_map[128] = {

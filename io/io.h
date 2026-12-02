@@ -47,6 +47,7 @@ void vga_init(void);
 void vga_clear(void);
 void vga_cell_at(unsigned row, unsigned col, uint8_t attr, char c);
 void vga_fill_all(uint8_t attr);          /* fill screen with attr+space */
+void vga_boot_status(const char *s);      /* one live status line (BUG-046) */
 void vga_cursor_hide(void);               /* CRTC hardware cursor off   */
 void console_vga_suppress(bool on);       /* console_putc -> serial only */
 void vga_set_color(uint8_t fg, uint8_t bg);

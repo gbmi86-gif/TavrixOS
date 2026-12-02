@@ -18,7 +18,7 @@ CFLAGS="-ffreestanding -fno-stack-protector -fno-pic -fno-pie \
 
 SRCS="kernel/kernel.c kernel/kprintf.c kernel/string.c kernel/tests.c
  kernel/power/power.c
- io/io.c io/interrupts.c io/mouse.c fs/ata.c fs/tfsd.c fs/ramfs.c drivers/drvman.c drivers/devmgr.c drivers/pci.c drivers/blkdev.c drivers/devtree.c drivers/ata_drv.c drivers/serial_drv.c drivers/monitor_drv.c drivers/net_e1000.c drivers/sata_ahci.c drivers/usb_uhci.c user/syscall.c user/uload.c fs/store.c gdt/gdt.c idt/idt.c cpu/cpu.c
+ io/io.c io/interrupts.c io/mouse.c time/clock.c fs/ata.c fs/tfsd.c fs/ramfs.c drivers/drvman.c drivers/devmgr.c drivers/pci.c drivers/blkdev.c drivers/devtree.c drivers/ata_drv.c drivers/serial_drv.c drivers/monitor_drv.c drivers/net_e1000.c drivers/sata_ahci.c drivers/usb_uhci.c user/syscall.c user/uload.c fs/store.c gdt/gdt.c idt/idt.c cpu/cpu.c
  memory/pmm.c memory/page.c memory/vmm.c memory/heap.c memory/slab.c
  time/time.c time/timer.c time/hpet.c time/pit.c scheduler/scheduler.c threads/threads.c
  process/process.c process/session.c crypto/crc32.c crypto/sha256.c
@@ -52,7 +52,7 @@ objcopy -O binary build/tavrix.elf build/kernel.bin
 echo "--- user programs (ring 3) ---"
 UFLAGS="-ffreestanding -fno-stack-protector -fno-pic -fno-pie -mno-red-zone \
  -mno-mmx -mno-sse -mno-sse2 -O2"
-USERPROGS="hello fsdemo sh forkdemo fddemo"
+USERPROGS="hello fsdemo sh forkdemo fddemo clockdemo pingdemo"
 _ui=0
 for p in $USERPROGS; do
     _base=$((0x10000000 + _ui * 0x100000))

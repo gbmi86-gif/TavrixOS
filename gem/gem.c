@@ -15,9 +15,11 @@
 #include "../video/video.h"
 #include "../io/io.h"
 #include "../io/mouse.h"
+#include "../drivers/driver.h"
 #include "../scheduler/scheduler.h"
 #include "../smp/smp.h"
 #include "../memory/pmm.h"
+#include "../memory/heap.h"
 #include "../cpu/cpu.h"
 #include "../time/time.h"
 #include "../time/timer.h"
@@ -104,6 +106,7 @@ static int win_topmost_at(uint32_t cx, uint32_t cy) {
 
 /* taskbar toggle: opening a window brings it to the top */
 static void gem_desktop_repaint(void);     /* defined below             */
+static void draw_shell(void);
 static void win_toggle(int i) {
     gwin_t *g = &wins[i];
     g->open = !g->open;
@@ -186,11 +189,30 @@ static uint8_t prev_buttons;
 static bool cur_drawn;
 static uint32_t snap[CUR_H][CUR_W];
 
+/* BUG-037: full-screen copy taken at drag grab. During the drag every
+ * step restores only the old-vs-new union rectangle from this copy
+ * (plain memcpy) and redraws just the dragged window - a full desktop
+ * glyph repaint per 25ms tick was slow enough under TCG to freeze the
+ * pointer mid-drag (the user-visible stutter). */
+static uint32_t *snap_screen;
+static uint32_t  snap_w, snap_h;
+static uint32_t  paint_lag_peak;
+static volatile uint32_t evt_ms;       /* BUG-038: timestamp stamped by
+                                        * the listener itself, so the
+                                        * storm measures injection->paint
+                                        * of ITS packets - the old probe
+                                        * read mouse.last_pkt_ms, which
+                                        * only real PS/2 packets update;
+                                        * on the user's 2-cpu boot a
+                                        * stale boot-time timestamp
+                                        * reported a bogus 19.5s lag */
+
 /* IRQ context: PS/2 deltas -> absolute pixels + click edges. Only
  * aligned stores here; the gem thread does all drawing. Signed math
  * with clamping: the old unsigned wrap threw the pointer to the far
  * edge instead of stopping it at the left/top border. */
 static void gem_mouse_irq(const mouse_event_t *ev) {
+    evt_ms = (uint32_t)timer_ms();     /* packet arrival, IRQ context  */
     if (!gem_ready)
         return;
     int nx = (int)cur_x + ev->dx;
@@ -324,16 +346,6 @@ static void top_line(char *line, size_t n) {
              (unsigned long long)(pmm_free_frames() * 4 / 1024), up);
 }
 
-static void redraw_top(void) {
-    char line[96];
-    top_line(line, sizeof(line));
-    uint32_t w = gfx_text_w(line);
-    if (win_over(r_top_x - 4, r_top_y - 3, w + 8, 22))
-        return;                        /* occluded: don't bleed        */
-    gfx_rect(r_top_x - 4, r_top_y - 3, w + 8, 22, col_bar_bg);
-    gfx_text(r_top_x, r_top_y, line, col_bar_fg);
-}
-
 static void redraw_stats(void) {
     char line[128];
     int pw = 0, fw = 0, sw = 0;
@@ -367,6 +379,7 @@ static void redraw_clock(void) {
 }
 
 /* ---- shell: output ring + command execution (gem thread only) ---- */
+static void sh_emit(const char *s);    /* drvman report -> shell ring  */
 static void sh_push(const char *s) {
     ksprintf(sh_out[sh_head], SH_LLEN, "%s", s);
     sh_head = (sh_head + 1) % SH_LINES;
@@ -381,8 +394,11 @@ static void sh_exec(const char *cmd) {
     ksprintf(buf, sizeof(buf), "gem> %s", cmd);
     sh_push(buf);
     if (!strcmp(cmd, "help")) {
-        sh_push("commands: help uptime verdict mem theme clear "
+        sh_push("commands: help uptime verdict mem modules theme clear "
                 "reboot shutdown halt exit");
+    } else if (!strcmp(cmd, "modules")) {
+        drvman_modules_report(sh_emit);
+        draw_shell();
     } else if (!strcmp(cmd, "uptime")) {
         fmt_uptime(buf, sizeof(buf));
         sh_push(buf);
@@ -531,8 +547,11 @@ static void gem_desktop_repaint(void) {
                                       "PS/2 not detected");
     int pw = 0, fw = 0, sw = 0;
     tests_results(&pw, &fw, &sw);
-    ksprintf(line, sizeof(line), "%d passed, %d failed%s", pw, fw,
-             sw ? " (1 skipped on smp)" : "");
+    if (sw)
+        ksprintf(line, sizeof(line), "%d passed, %d failed (%d skipped)",
+                 pw, fw, sw);
+    else
+        ksprintf(line, sizeof(line), "%d passed, %d failed", pw, fw);
     kv_line(lx, ly + 144, "self test", line);
     gfx_rect(lx, ly + 176, ww - 48, 1, col_win_border);
     r_stats_x = lx;
@@ -641,6 +660,17 @@ static bool gem_press(uint32_t cx, uint32_t cy) {
                 gem_desktop_repaint();
             }
             if (cy < g->y + TITLE_H) {
+                cursor_erase();            /* snapshot without the arrow */
+                uint32_t W = video_width(), H = video_height();
+                uint32_t *ns = krealloc(snap_screen,
+                                        (size_t)W * H * 4);
+                if (ns) {
+                    snap_screen = ns;
+                    snap_w = W;
+                    snap_h = H;
+                    memcpy(snap_screen, video_fb(),
+                           (size_t)W * H * 4);
+                }
                 dragging = true;
                 drag_win = hit;
                 drag_offx = cx - g->x;
@@ -655,9 +685,33 @@ static bool gem_press(uint32_t cx, uint32_t cy) {
     return false;
 }
 
+/* restore the union of the window's old and new rectangle from the
+ * grab-time snapshot, then the caller redraws the window at its new
+ * spot. Without a snapshot (direct drag without a grab) fall back to
+ * the full repaint: correct, just slow. */
+static void drag_restore(uint32_t ox, uint32_t oy, const gwin_t *g) {
+    if (!snap_screen) {
+        gem_desktop_repaint();
+        return;
+    }
+    uint32_t W = video_width(), H = video_height();
+    uint32_t x0 = ox < g->x ? ox : g->x;
+    uint32_t y0 = oy < g->y ? oy : g->y;
+    uint32_t xe = ox + g->w > g->x + g->w ? ox + g->w : g->x + g->w;
+    uint32_t ye = oy + g->h > g->y + g->h ? oy + g->h : g->y + g->h;
+    if (x0 >= W || y0 >= H)
+        return;
+    if (xe > W) xe = W;
+    if (ye > H) ye = H;
+    uint32_t pw = video_pitch() / 4;
+    for (uint32_t y = y0; y < ye; y++)
+        memcpy(video_fb() + y * pw + x0, snap_screen + y * pw + x0,
+               (xe - x0) * 4);
+}
+
 /* follow the pointer while a drag is held. The dragged window stays
- * fully on screen (below the top bar, above the taskbar) and the full
- * desktop repaint keeps the proven draw order. */
+ * fully on screen (below the top bar, above the taskbar); movement
+ * repaints only what changed (BUG-037 fast path). */
 static void gem_drag_step(void) {
     if (!dragging)
         return;
@@ -674,9 +728,15 @@ static void gem_drag_step(void) {
     if (ny > ymax)
         ny = ymax;
     if (nx != g->x || ny != g->y) {
+        uint32_t ox = g->x, oy = g->y;
         g->x = nx;
         g->y = ny;
-        gem_desktop_repaint();
+        drag_restore(ox, oy, g);
+        switch (drag_win) {              /* only the moved window      */
+        case WIN_SHELL: draw_shell(); break;
+        case WIN_TESTS: draw_tests(); break;
+        case WIN_ABOUT: draw_about(); break;
+        }
     }
     cursor_paint();
 }
@@ -738,6 +798,11 @@ static void gem_thread(void *arg) {
          * we slept cannot leave a trail. */
         mouse_state_t mst;
         mouse_get_state(&mst);
+        if (cur_moved && evt_ms) {
+            uint32_t lag = (uint32_t)timer_ms() - evt_ms;
+            if (lag > paint_lag_peak)
+                paint_lag_peak = lag;      /* worst event->paint delay  */
+        }
         if (dragging && !(mst.buttons & 1)) {
             dragging = false;              /* button released mid-drag  */
             kprintf("[gem] drag done\n");
@@ -750,21 +815,70 @@ static void gem_thread(void *arg) {
             cur_moved = false;
         }
 
-        /* once per kernel second: live values */
+        /* once per kernel second: live values. Only the clock/uptime
+         * actually change - BUG-037: redrawing the top bar and stats
+         * here too hitched the pointer once per second for the whole
+         * glyph pass (top/stats are static, drawn at init). */
         uint32_t sec = (uint32_t)(timer_ms() / 1000);
         if (sec != last_sec && gem_ready) {
             last_sec = sec;
             cursor_erase();
-            redraw_top();
-            redraw_stats();
             redraw_clock();
             cursor_paint();
         }
     }
 }
 
+static void sh_emit(const char *s) { sh_push(s); }
+
+/* ---- boot splash: BUG-047 moved the actual painting into
+ * video_boot_splash (logo + progress bar in video.c); gem only feeds it
+ * real desktop milestones (40-100% of the unified boot bar). ---- */
+static char splash_label[48];
+
+static void splash_paint(int pct) {
+    video_boot_splash(pct, splash_label);
+}
+
+static void splash_step(int pct, const char *label) {
+    ksprintf(splash_label, sizeof(splash_label), "%s", label);
+    splash_paint(pct);
+    kprintf("[gem] splash %d%% - %s\n", pct, label);
+}
+
+/* ---- pointer stress hook (BUG-037 verification) ----
+ * Drives the exact listener the PS/2 IRQ drives, from thread context:
+ * 200 synthetic packets while the gem thread paints at its cadence.
+ * The peak IRQ->paint lag must stay far below one pointer-cadence
+ * multiple (150ms budget) and the decoder must never lose sync. */
+static void gem_storm_thread(void *arg) {
+    (void)arg;
+    thread_sleep_ms(400);                  /* desktop settles           */
+    mouse_state_t m0, m1;
+    mouse_get_state(&m0);
+    paint_lag_peak = 0;
+    evt_ms = 0;                        /* measure only storm packets   */
+    for (int i = 0; i < 200; i++) {
+        mouse_event_t ev = { (i % 7) - 3, (i % 5) - 2, 0 };
+        gem_mouse_irq(&ev);
+        if (i % 8 == 0)
+            thread_sleep_ms(1);            /* let the painter run       */
+    }
+    thread_sleep_ms(120);                  /* last paint lands          */
+    mouse_get_state(&m1);
+    bool ok = m1.resyncs == m0.resyncs && paint_lag_peak < 150;
+    kprintf("[gem] pointer storm: 200 packets, peak paint lag %ums, "
+            "resyncs %u -> %u: %s\n", paint_lag_peak,
+            m0.resyncs, m1.resyncs, ok ? "ok" : "FAIL");
+    thread_exit();
+}
+
 /* ---- entry / exit ---- */
 void gem_stop(void) {
+    if (snap_screen) {
+        kfree(snap_screen);
+        snap_screen = 0;
+    }
     gem_ready = false;                     /* the gem thread exits      */
     cursor_erase();
     if (gem_mouse_listener_set)
@@ -1002,6 +1116,7 @@ bool gem_start(void) {
     cur_moved = false;
     click_pending = false;
     prev_buttons = 0;
+    splash_step(45, "framebuffer online");        /* BUG-047: 40-80 desktop */
     gem_ready = true;                      /* BEFORE the first draw     */
     if (!cursor_trail_selftest() || !cursor_move_selftest() ||
         !gem_drag_selftest()) {
@@ -1010,6 +1125,8 @@ bool gem_start(void) {
         video_text_mode();
         return false;
     }
+    splash_step(70, "windows + input selftests");
+    splash_step(80, "composing desktop");
     cursor_erase();                        /* selftests may have painted */
     cur_x = video_width() / 2;             /* the selftests moved it;   */
     cur_y = video_height() / 2;            /* park the pointer centred  */
@@ -1017,12 +1134,34 @@ bool gem_start(void) {
     cur_dy = cur_y;
     cur_drawn = false;
     cur_moved = false;
+    /* BUG-041: the splash paints after the drag selftest's final desktop
+     * repaint, so without an explicit repaint here the splash stayed on
+     * screen forever (clock/uptime dots kept appearing on the splash) */
+    gem_desktop_repaint();
+    splash_step(92, "welcome");            /* BUG-047: 80-100 welcome   */
+    thread_sleep_ms(450);                  /* BUG-048: let it register  */
     if (mouse_present()) {
         mouse_set_listener(gem_mouse_irq);
         gem_mouse_listener_set = true;
-        cursor_paint();                    /* pointer visible at once   */
     }
+    splash_step(100, "entering desktop");
+    thread_sleep_ms(650);                  /* completed bar hold        */
+    /* BUG-048: BUG-041 pattern - the last splash frame must not survive
+     * boot (the user saw the splash frozen at 100% forever). Repaint the
+     * desktop over it, reset the sprite bookkeeping (the repaint wiped
+     * the sprite) and re-anchor the pointer at the desktop centre. */
+    gem_desktop_repaint();
+    cur_drawn = false;
+    cur_x = video_width() / 2;
+    cur_y = video_height() / 2;
+    cur_dx = cur_x;
+    cur_dy = cur_y;
+    if (mouse_present())
+        cursor_paint();                    /* pointer visible at once   */
 
+    tcb_t *st = thread_create("gemstorm", gem_storm_thread, 0, 0);
+    if (st)
+        thread_launch(st);
     tcb_t *t = thread_create("gem", gem_thread, 0, 0);
     thread_launch(t);
     kprintf("[gem] desktop online 1024x768x32 - clicks %s\n",
