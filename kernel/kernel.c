@@ -91,6 +91,12 @@ void kmain(bootinfo_t *bi_phys) {
     kprintf("[cpu] %s family %u model %u cores %u | %s\n",
             cpu_info()->vendor, cpu_info()->family, cpu_info()->model,
             cpu_info()->cores, cpu_features_str());
+    uint32_t simd = cpu_enable_simd();     /* BSP core: CR0/CR4/XCR0     */
+    bool     nx   = cpu_enable_nx();       /* BSP core: EFER.NXE         */
+    if (simd || nx)
+        kprintf("[cpu] hw state: simd=%s nxe=%s | %s\n",
+                simd == 3 ? "sse+avx" : simd == 1 ? "sse" : "off",
+                nx ? "on" : "off", cpu_info()->brand);
 
     gdt_init();
     idt_init();

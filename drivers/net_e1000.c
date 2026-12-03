@@ -142,7 +142,12 @@ bool net_recv(void *buf, uint16_t *len) {
     desc[12] = 0;                            /* clear status, recycle */
     REG(R_ICR) = REG(R_ICR);                 /* ack any pending ICR   */
     rx_tail = (rx_tail + 1) % NDESC;
-    REG(R_RDT) = rx_tail;                    /* hand the slot back    */
+    /* BUG-064: RDT is the armed-slot marker the model compares against
+     * its own RDH - writing rx_tail here collapsed the armed window to
+     * zero, so EVERY frame after the first was dropped on arrival (the
+     * filter-dump capture showed perfect wire traffic both directions).
+     * Release the consumed slot with a full-ring window instead. */
+    REG(R_RDT) = (rx_tail + NDESC - 1) % NDESC;
     *len = n;
     if (eop)
         rx_count++;

@@ -6,9 +6,10 @@
  * file command goes through SYS_OPEN/READ/WRITE/CLOSE to TFSD.
  *
  * Commands: help, echo <text>, write <path> <text>, cat <path>,
- * uptime, probe (self-test exit). Unknown commands are rejected
- * politely. probe exits with 77 - the kernel test injects that line
- * through the stdin path and checks the exit code.
+ * uptime, format yes, parts / part resize|create|delete (the TDF
+ * disk manager), probe (self-test exit). Unknown commands are
+ * rejected politely. probe exits with 77 - the kernel test injects
+ * that line through the stdin path and checks the exit code.
  */
 #define SYS_WRITE  1
 #define SYS_EXIT   2
@@ -16,6 +17,8 @@
 #define SYS_OPEN   4
 #define SYS_READ   5
 #define SYS_CLOSE  6
+#define SYS_FS_FORMAT 13
+#define SYS_PARTCTL   14
 
 static long sys3(long n, long a, long b, long c) {
     long r;
@@ -50,6 +53,42 @@ static void num2dec(char *dst, long v) {   /* v < 1000 for our uses */
     else { dst[0] = (char)('0' + v); dst[1] = 0; }
 }
 
+static void u32dec(char *dst, unsigned v) {   /* partition sizes      */
+    char t[12];
+    int n = 0;
+    do { t[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+    for (int i = 0; i < n; i++)
+        dst[i] = t[n - 1 - i];
+    dst[n] = 0;
+}
+
+static unsigned pdec(const char *s) {        /* tiny parse of digits */
+    unsigned v = 0;
+    while (*s >= '0' && *s <= '9')
+        v = v * 10u + (unsigned)(*s++ - '0');
+    return v;
+}
+
+static unsigned ld32(const char *p) {        /* LE u32 from a struct */
+    const unsigned char *q = (const unsigned char *)p;
+    return q[0] | (q[1] << 8) | (q[2] << 16) | ((unsigned)q[3] << 24);
+}
+
+/* next space-separated token, split in place (NULL at the end) */
+static char *tok(char **p) {
+    char *s = *p;
+    while (*s == ' ')
+        s++;
+    if (!*s) { *p = s; return 0; }
+    char *t = s;
+    while (*s && *s != ' ')
+        s++;
+    if (*s)
+        *s++ = 0;
+    *p = s;
+    return t;
+}
+
 static char lbuf[128];
 static char fbuf[64];
 
@@ -73,7 +112,189 @@ static void cmd_write(const char *path, const char *text) {
         say("written\n");
 }
 
-void _start(void) {
+/* ---- TDF disk management (the "Disk Management" of TavrixOS).
+ * 0.20.4: multi-disk - 'disks' lists every disk + partitions, 'parts'
+ * takes an optional disk index, and the part ops take an optional
+ * trailing disk index (omit it = the boot disk, as before). ---- */
+
+static void cmd_parts(unsigned dev) {
+    char buf[12 * 32];
+    long n = sys3(SYS_PARTCTL, 0, (long)buf, (long)dev);
+    if (n <= 0) { say("parts: no TDF table on that disk\n"); return; }
+    static const char *tn[6] = { "?", "boot", "krnl", "uarc", "tfs", "data" };
+    char d[12];
+    u32dec(d, dev);
+    say("disk "); say(d); say("\n");
+    say("idx type  start    size(LBA) flags label\n");
+    for (long i = 0; i < n; i++) {
+        const char *e = buf + i * 32;
+        unsigned type = ld32(e), flags = ld32(e + 4);
+        unsigned start = ld32(e + 8), size = ld32(e + 12);
+        char d[12];
+        u32dec(d, (unsigned)i);
+        say(d); say("   ");
+        say(tn[type < 6 ? type : 0]);
+        for (int pad = slen(tn[type < 6 ? type : 0]); pad < 6; pad++)
+            say(" ");
+        u32dec(d, start);
+        say(d);
+        for (int pad = slen(d); pad < 9; pad++)
+            say(" ");
+        u32dec(d, size);
+        say(d);
+        for (int pad = slen(d); pad < 10; pad++)
+            say(" ");
+        say(flags & 1 ? "ro " : "rw ");
+        say(e + 16);
+        say("\n");
+    }
+}
+
+static int alldigits(const char *s) {      /* a decimal token? */
+    if (!s || !s[0])
+        return 0;
+    for (; *s; s++)
+        if (*s < '0' || *s > '9')
+            return 0;
+    return 1;
+}
+
+static void cmd_disks(void) {
+    char buf[4 * 32];
+    long nd = sys3(SYS_PARTCTL, 4, (long)buf, (long)sizeof(buf));
+    if (nd <= 0) { say("disks: kernel has no disk list\n"); return; }
+    static const char *tn[6] = { "?", "boot", "krnl", "uarc", "tfs", "data" };
+    for (long d = 0; d < nd; d++) {
+        const char *e = buf + d * 32;
+        char name[17];
+        for (int i = 0; i < 16; i++)
+            name[i] = e[i];
+        name[16] = 0;
+        unsigned lbas = ld32(e + 16), nparts = ld32(e + 20),
+                 flags = ld32(e + 24);
+        char c[12];
+        u32dec(c, (unsigned)d);
+        say("disk "); say(c); say(" "); say(name);
+        say("  "); u32dec(c, lbas); say(c); say(" LBA(s)  ");
+        if (!(flags & 1)) {
+            say("no TDF table\n");
+            continue;
+        }
+        u32dec(c, nparts); say(c); say(" part(s)\n");
+        char pbuf[12 * 32];
+        long n = sys3(SYS_PARTCTL, 0, (long)pbuf, d);
+        for (long i = 0; i < n; i++) {
+            const char *pe = pbuf + i * 32;
+            unsigned type = ld32(pe), fl = ld32(pe + 4);
+            unsigned start = ld32(pe + 8), size = ld32(pe + 12);
+            say("  ");
+            u32dec(c, (unsigned)i); say(c);
+            for (int pad = slen(c); pad < 4; pad++)
+                say(" ");
+            say(tn[type < 6 ? type : 0]);
+            for (int pad = slen(tn[type < 6 ? type : 0]); pad < 6; pad++)
+                say(" ");
+            u32dec(c, start); say(c);
+            for (int pad = slen(c); pad < 9; pad++)
+                say(" ");
+            u32dec(c, size); say(c);
+            for (int pad = slen(c); pad < 10; pad++)
+                say(" ");
+            say(fl & 1 ? "ro " : "rw ");
+            say(pe + 16);
+            say("\n");
+        }
+    }
+}
+
+static void part_req(long op, const char *label, unsigned size_lbas) {
+    char req[20];
+    for (int i = 0; i < 20; i++)
+        req[i] = 0;
+    for (int i = 0; label[i] && i < 15; i++)
+        req[i] = label[i];
+    req[16] = (char)size_lbas;
+    req[17] = (char)(size_lbas >> 8);
+    req[18] = (char)(size_lbas >> 16);
+    req[19] = (char)(size_lbas >> 24);
+    long r = sys3(SYS_PARTCTL, op, (long)req, (long)sizeof(req));
+    if (r == 0)
+        say("part: done (run 'parts' to see the table)\n");
+    else
+        say("part: rejected by the kernel\n");
+}
+
+/* ops 5..7 carry the disk index: label[16] + size u32 + dev u32 */
+static void part_req_disk(long op, const char *label, unsigned size_lbas,
+                          unsigned dev) {
+    char req[24];
+    for (int i = 0; i < 24; i++)
+        req[i] = 0;
+    for (int i = 0; label[i] && i < 15; i++)
+        req[i] = label[i];
+    req[16] = (char)size_lbas;
+    req[17] = (char)(size_lbas >> 8);
+    req[18] = (char)(size_lbas >> 16);
+    req[19] = (char)(size_lbas >> 24);
+    req[20] = (char)dev;
+    req[21] = (char)(dev >> 8);
+    req[22] = (char)(dev >> 16);
+    req[23] = (char)(dev >> 24);
+    long r = sys3(SYS_PARTCTL, op, (long)req, (long)sizeof(req));
+    if (r == 0)
+        say("part: done (run 'disks' to see the tables)\n");
+    else
+        say("part: rejected by the kernel\n");
+}
+
+static void cmd_part(char *args) {
+    char *sub = tok(&args);
+    if (!sub) {
+        say("usage: parts [disk]\n"
+            "       disks\n"
+            "       part resize <label> <MiB> [disk]\n"
+            "       part create <label> <MiB> [disk]\n"
+            "       part delete <label> [disk]\n");
+        return;
+    }
+    if (scmp(sub, "resize") == 0 || scmp(sub, "create") == 0) {
+        char *lbl = tok(&args), *ms = tok(&args), *ds = tok(&args);
+        if (!lbl || !ms) {
+            say("usage: part "); say(sub);
+            say(" <label> <MiB> [disk]\n");
+            return;
+        }
+        unsigned mib = pdec(ms);
+        if (mib == 0 || mib > 64) {
+            say("part: size must be 1..64 MiB\n");
+            return;
+        }
+        if (scmp(sub, "resize") == 0) {
+            if (alldigits(ds))
+                part_req_disk(7, lbl, mib * 2048u, pdec(ds));
+            else
+                part_req(1, lbl, mib * 2048u);
+        } else if (alldigits(ds)) {
+            part_req_disk(5, lbl, mib * 2048u, pdec(ds));
+        } else {
+            part_req(2, lbl, mib * 2048u);
+        }
+    } else if (scmp(sub, "delete") == 0) {
+        char *lbl = tok(&args), *ds = tok(&args);
+        if (!lbl) {
+            say("usage: part delete <label> [disk]\n");
+            return;
+        }
+        if (alldigits(ds))
+            part_req_disk(6, lbl, 0, pdec(ds));
+        else
+            part_req(3, lbl, 0);
+    } else {
+        say("part: unknown sub-command - try 'part'\n");
+    }
+}
+
+__attribute__((section(".text.first"))) void _start(void) {
     say("sh: ring-3 shell ready - the kernel terminal owns the keys\n");
     say("    type 'sh' there to hand the keyboard over\n");
 
@@ -96,7 +317,7 @@ void _start(void) {
         if (*cmd == 0) {
             /* empty line */
         } else if (scmp(cmd, "help") == 0) {
-            say("commands: help echo write cat uptime probe\n");
+            say("commands: help echo write cat uptime format parts disks part probe\n");
         } else if (scmp(cmd, "echo") == 0) {
             say(arg); say("\n");
         } else if (scmp(cmd, "write") == 0) {
@@ -113,6 +334,24 @@ void _start(void) {
             char d[12];
             num2dec(d, ms / 1000);
             say("uptime: "); say(d); say("s\n");
+        } else if (scmp(cmd, "format") == 0) {
+            /* destructive - it only runs with the confirmation word */
+            if (scmp(arg, "yes") != 0) {
+                say("usage: format yes   (re-creates the filesystem, "
+                    "all files are lost)\n");
+            } else if (sys3(SYS_FS_FORMAT, 0, 0, 0) == 0) {
+                say("format: fresh filesystem seeded (readme.txt, "
+                    "demo.txt, docs/)\n");
+            } else {
+                say("format: failed\n");
+            }
+        } else if (scmp(cmd, "parts") == 0) {
+            char *ds = tok(&arg);
+            cmd_parts(alldigits(ds) ? pdec(ds) : 0u);
+        } else if (scmp(cmd, "disks") == 0) {
+            cmd_disks();
+        } else if (scmp(cmd, "part") == 0) {
+            cmd_part(arg);
         } else if (scmp(cmd, "probe") == 0) {
             sys3(SYS_EXIT, 77, 0, 0);      /* self-test probe */
             for (;;)

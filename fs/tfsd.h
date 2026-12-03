@@ -34,6 +34,17 @@ bool tfsd_mounted(void);
 bool tfsd_fresh_format(void);           /* this boot formatted the disk  */
 /* drop all caches and reload from disk - runs journal recovery first */
 bool tfsd_remount(void);
+/* v2: explicitly re-create the filesystem (metadata wiped, store
+ * reseeds via the fresh flag). Mount never erases a non-blank disk on
+ * its own any more - fresh filesystems only come from here. */
+bool tfsd_format(void);
+/* v2.1 disk manager: resize the MOUNTED TFS partition (label must
+ * match its TDF entry). Shrink verifies every referenced data block
+ * survives; grow refuses ranges claimed by data partitions (nested
+ * system partitions are tolerated). Rewrites the superblock pair with
+ * the new geometry, commits the TDF entry and remounts. */
+bool tfsd_resize(const char *label, uint32_t size_lbas);
+uint32_t tfsd_fs_start_lba(void);       /* mount point LBA (0 = none)   */
 
 /* paths are slash-separated from the FS root: "docs/readme.txt" */
 bool tfsd_put(const char *path, const void *data, uint32_t len);

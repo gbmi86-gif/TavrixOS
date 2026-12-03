@@ -38,7 +38,12 @@ static volatile uint32_t aps_online;
 static uint32_t madt_cpus;
 static uint8_t  bsp_id;
 static bool     smp_ready;
-static void   (*ap_hook)(void);     /* parked APs run this once set       */
+/* BUG-061: the BSP writes this pointer long after the AP parked. Without
+ * volatile, gcc hoisted the NULL check out of the park loop (hlt/sti have
+ * no memory clobber), so the AP ignored the join hook forever - while its
+ * tick IPIs kept running sched_tick on a CPU that never joined the
+ * scheduler, freezing the system at random points mid phase 2. */
+static void (*volatile ap_hook)(void);     /* parked APs run this once set */
 
 static uint64_t ap_stacks[SMP_MAX_AP][1024];      /* 8 KiB per AP    */
 
@@ -53,6 +58,10 @@ void ap_main(void) {
     idt_ap_attach();            /* first! own IDTR before ANY interrupt */
     gdt_init_cpu(smp_cpu_index());  /* BUG-030: own GDT+TSS - ring-3 tasks
                                        are now safe to run on this core */
+    /* CR0/CR4/XCR0/EFER are per-core MSRs: the BSP's enable does not
+     * carry over, so every AP turns its own state on too */
+    cpu_enable_simd();
+    cpu_enable_nx();
     apic_ap_timer_mask();       /* ticks arrive as broadcast IPIs instead */
 
     /* diagnostic: verify this core's LAPIC timer actually counts and

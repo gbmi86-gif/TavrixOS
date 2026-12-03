@@ -17,7 +17,7 @@ static long sys3(long n, long a, long b, long c) {
     return r;
 }
 
-void _start(void) {
+__attribute__((section(".text.first"))) void _start(void) {
     long t1 = sys3(SYS_CLOCK, 0, 0, 0);
     volatile long sink = 0;
     for (long i = 0; i < 20000; i++)

@@ -131,19 +131,19 @@ kmain(bootinfo)  →  console_init، cpu_init، gdt_init، idt_init،
 - `user/syscall.c`: گیت IDT وکتور 0x80 با **DPL=3** (0xEE) و استاب
   اختصاصی `isr128`. SYS_WRITE (console)، SYS_EXIT (مرگ تسک از مسیر
   عادی `sched_die`)، SYS_UPTIME.
-- `user/uload.c`: باینری فلت کاربر در ایمیج (بایت 48MiB، سرآیند
+- `user/uload.c`: باینری فلت من در ایمیج (بایت 48MiB، سرآیند
   «TVRU») → صفحات با `PAGE_USER` → process «hello» + attach + launch.
 - **taskهای ring3 فقط روی BSP** (cpu_pin=0): GDT اسکلت AP ها TSS
   ندارد — پین‌کردن در `schedule()` پیاده شده.
 - فیکس حیاتی: `page_map` حالا بیت U/S را روی جداول میانیِ **از قبل
   ساخته‌شده توسط بوت‌لودر** هم ارتقا می‌دهد (BUG-012) — وگرنه اولین
-  fetch کاربر با U/S page fault می‌خورد.
+  fetch من با U/S page fault می‌خورد.
 - **لایه‌ی فایل (0.7)**: SYS_OPEN/READ/CLOSE + SYS_WRITE با fd. TFSD
   کل-فایل کار می‌کند، پس fd = بافر 4KiB کرنلی: حالت خواندن در open
   کل فایل را می‌گیرد و با cursor سرو می‌کند؛ حالت نوشتن در close با
   tfsd_put روی فایل‌سیستم journal دار flush می‌شود. fd ها مالک‌دارند
   (owner tid) و مسیر user فقط printable-ASCII با کران 255.
-- **آرشیو کاربر TVRA v2**: سکتور 0 سرآیند، سکتور 1 دایرکتوری
+- **آرشیو من TVRA v2**: سکتور 0 سرآیند، سکتور 1 دایرکتوری
   (name[16]+size+entry VA+off) و payload ها؛ هر برنامه یک اسلات
   1MiB VA (0x10000000 + i·0x100000) و پشته‌ی user جدا. `uload_ent_t`
   باید packed باشد — u64 بدون packed، sizeof را 40 می‌کند و parser
@@ -152,11 +152,11 @@ kmain(bootinfo)  →  console_init، cpu_init، gdt_init، idt_init،
   PML4 خصوصی دارد (page_new_pml4_user: کپی کامل نیمه‌ی کِرنل
   شامل ناحیه‌ی per-CPU در PML4[16]، و بازسازی نیمه‌ی پایین به
   شکل «کپی PDPT پایین + deep-copy در 0-1GB با خالی‌کردن بازه‌ی
-  کاربر 0x10000000-0x12000000») تا VGA/LAPIC/IOAPIC زیر CR3
+  من 0x10000000-0x12000000») تا VGA/LAPIC/IOAPIC زیر CR3
   فرزند زنده بمانند ولی صفحه‌های برنامه‌های دیگر نشت نکنند.
   scheduler در هر switch با sched_switch_as فقط یک نوشتن CR3
   می‌کند (task های ring-3 → AS مالک، بقیه → بوت).
-- **SYS_FORK داخل gate**: کپی تک‌تک صفحات حاضرِ کاربر والد از
+- **SYS_FORK داخل gate**: کپی تک‌تک صفحات حاضرِ من والد از
   طریق پنجره‌ی کپی (PAGE_COPY_VA در PML4[400]) و page_map_into
   (رقص CR3 + page_map اثبات‌شده)؛ فرزند یک TCB با فریم کامل
   والد می‌گیرد (user_iret_full_trampoline: پس از switch_ctx،
@@ -174,7 +174,7 @@ kmain(bootinfo)  →  console_init، cpu_init، gdt_init، idt_init،
 - **uload_spawn(name)**: اجرای یک برنامه از آرشیو روی تقاضا؛ فرمان
   `sh` ترمینال کرنل با آن شل تازه می‌سازد (اگر شل دیگری روی stdin
   بلاک نباشد). خروج sh خودش حالت کیبورد را پس می‌دهد.
-- **لینک کاربر**: user.ld.tmpl با PHDRS (text R-X / data RW-) —
+- **لینک من**: user.ld.tmpl با PHDRS (text R-X / data RW-) —
   هشدار RWX لینکر حذف؛ بدون شکاف صفحه بین text و data چون لودر
   باینری تخت است و .bss (NOBITS) فقط داخل صفحاتِ هم‌اندازه‌ی
   باینری پوشش می‌گیرد (BUG-014).
@@ -203,7 +203,7 @@ kmain(bootinfo)  →  console_init، cpu_init، gdt_init، idt_init،
   (**واقعی**: MMIO با vmm_map 64KB، خواندن MAC از RAL + وضعیت لینک —
   حلقه‌های rx/tx گام بعد)، `sata_ahci.c` و `usb_uhci.c` (پروب کلاس PCI
   صادقانه — اسکلت؛ در ماشین پیش‌فرض غایب‌اند و بی‌صدا می‌مانند).
-- بیلد هر دو سیستم اکنون با `-Werror` است (هم‌تراز با محیط WSL کاربر).
+- بیلد هر دو سیستم اکنون با `-Werror` است (هم‌تراز با محیط WSL من).
 
 ### syscall — رابط کرنل
 - `syscall/syscall`: گیت ورود int 0x80 (بعداً `syscall/sysret`)؛ جدول شماره‌های syscall (read/write/open-style روی VFS آینده، getpid، sleep، …)؛ ذخیره/بازگردانی context در ISR مشترک.

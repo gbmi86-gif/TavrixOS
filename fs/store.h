@@ -16,6 +16,10 @@ typedef struct {
 /* mount TFSD on the disk (fresh-format+seed when needed) or fall back
  * to the in-memory ramfs; never fails - worst case is volatile store */
 void store_init(void);
+/* v2: explicitly re-create the filesystem and reseed it (the shell
+ * asks via SYS_FS_FORMAT). false on the ramfs backend - nothing to
+ * format there. */
+bool store_format(void);
 
 const char *store_backend(void);       /* "tfsd (disk)" | "ramfs"        */
 bool        store_disk(void);          /* true = persistent backend      */

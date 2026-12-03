@@ -65,7 +65,7 @@ static const char shared_path[] = "shared.txt";
 static const char child_path[]  = "child.txt";
 static char buf[256];
 
-void _start(void) {
+__attribute__((section(".text.first"))) void _start(void) {
     long fd = wopen(shared_path);
     if (fd < 0)
         sys1(SYS_EXIT, 43);

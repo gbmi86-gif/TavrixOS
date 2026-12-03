@@ -29,7 +29,7 @@ static void print_str(const char *s) {
             emit_char(*s++);
         return;
     }
-    console_write(s, strlen(s));
+    console_write_raw(s, strlen(s));   /* the console lock is held here */
 }
 
 static void print_num(uint64_t v, int base, int negative, int width, char pad) {
@@ -160,13 +160,13 @@ int ksprintf(char *out, size_t cap, const char *fmt, ...) {
 }
 
 void kprintf(const char *fmt, ...) {
-    /* one line at a time across cores: two vCPUs printing concurrently
-     * would otherwise interleave mid-line on the serial console */
-    static spinlock_t print_lock = SPINLOCK_INIT;
-    uint64_t fl = spin_lock_irqsave(&print_lock);
+    /* BUG-062: hold the SHARED console lock across the whole line so
+     * kernel output and ring-3 SYS_WRITE never interleave mid-line;
+     * the private print_lock alone could not see user writes */
+    uint64_t cl = console_lock_take();
     __builtin_va_list ap;
     __builtin_va_start(ap, fmt);
     kvprintf(fmt, ap);
     __builtin_va_end(ap);
-    spin_unlock_irqrestore(&print_lock, fl);
+    console_lock_give(cl);
 }

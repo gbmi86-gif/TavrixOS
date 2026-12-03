@@ -11,6 +11,7 @@
  * no allocator bitmap on disk to corrupt).
  */
 #include "fs/tfsd.h"
+#include "fs/tdf.h"
 #include "fs/ata.h"
 #include "drivers/driver.h"
 #include "crypto/crc32.h"
@@ -42,12 +43,15 @@ static bool tfsd_debug_corrupt_inode_impl(const char *path);
  * safe against that. The ATA layer takes its own lock underneath, so
  * the lock order is fs_lock -> ata lock, one direction only. */
 
-/* ---- geometry (FS-relative 4K blocks; block b = 8 LBAs) ---- */
+/* ---- geometry (FS-relative 4K blocks; block b = 8 LBAs) ----
+ * v2: the region comes from the TDF partition table when the disk
+ * carries one; the constants below are the legacy fallback layout and
+ * the sizing maximum for the static allocator bitmaps. */
 #define TFS_BLOCK        4096u
 #define TFS_SPB          8u
 #define TFS_START_LBA    0x11000u
 #define TFS_TOTAL_LBAS   131072u
-#define TFS_TOTAL_BLOCKS ((TFS_TOTAL_LBAS - TFS_START_LBA) / TFS_SPB)
+#define TFS_TOTAL_BLOCKS_MAX ((TFS_TOTAL_LBAS - TFS_START_LBA) / TFS_SPB)
 
 #define SB_BLOCK         0u
 #define SB_MIRROR_BLOCK  1u
@@ -56,7 +60,7 @@ static bool tfsd_debug_corrupt_inode_impl(const char *path);
 #define ITBL_BLOCK       34u
 #define ITBL_BLOCKS      8u
 #define DATA_BLOCK       42u
-#define DATA_BLOCKS      (TFS_TOTAL_BLOCKS - DATA_BLOCK)  /* 7638 */
+#define DATA_BLOCKS_MAX  (TFS_TOTAL_BLOCKS_MAX - DATA_BLOCK)  /* 7638 */
 
 #define TFS_MAGIC        "1HrL"  /* the filesystem signature            */
 #define TFS_LABEL        "TFSD"
@@ -73,11 +77,19 @@ static bool tfsd_debug_corrupt_inode_impl(const char *path);
 #define TFS_TX_MAX       16u
 #define TFS_DIR_ENT      264u    /* ino u32 + nlen u8 + pad + name[256] */
 #define TFS_DIR_PER_BLK  15u
-#define TFS_DIR_CAP      128u    /* max entries per directory (v1)      */
+/* BUG-059: the entry cap must match the real geometry (12 blocks x 15
+ * slots = 180). The old fixed 128 let dir_add grow a directory past
+ * dirtmp's capacity, so entries could exist that dir_remove / repair
+ * then had to refuse (cnt >= TFS_DIR_CAP). */
+#define TFS_DIR_CAP      (TFS_NDIRECT * TFS_DIR_PER_BLK)  /* 180 */
+#define TFS_MAX_FILE     ((TFS_NDIRECT + TFS_IND_N) * TFS_BLOCK) /* ~4 MB */
 
 static bool     mounted;
 static bool     fresh;
 static uint32_t fs_start;
+/* runtime geometry - legacy defaults until mount/format applies TDF */
+static uint32_t fs_total_blocks = TFS_TOTAL_BLOCKS_MAX;
+static uint32_t fs_data_blocks  = DATA_BLOCKS_MAX;
 static struct {
     uint32_t free_blocks, inode_used, state, jseq;
 } sb;
@@ -93,7 +105,9 @@ static uint32_t tx_lba[TFS_TX_MAX];
 static uint32_t tx_n;
 static bool     tx_itbl_staged[ITBL_BLOCKS];
 
-static uint8_t  freebmp[DATA_BLOCKS / 8 + 1];
+static uint8_t  freebmp[DATA_BLOCKS_MAX / 8 + 1];
+static uint8_t  protp[DATA_BLOCKS_MAX / 8 + 1];  /* blocks owned by other
+                                                    partitions (TDF v2) */
 
 typedef struct {
     uint32_t ino, mode, size, links, mtime, ctime, content_crc;
@@ -127,8 +141,13 @@ static void wr32(uint8_t *p, uint32_t v) {
 
 static uint32_t blba(uint32_t block) { return fs_start + block * TFS_SPB; }
 
-/* ---- block IO: 8 single-sector commands through mbuf ---- */
+/* ---- block IO: 8 single-sector commands through mbuf ----
+ * BUG-053: central range check - callers used to hand raw block numbers
+ * straight through (journal replay targets, inode direct[] refs), and a
+ * corrupt value could address anything on the disk. */
 static bool bwrite(uint32_t block, const uint8_t *src4k) {
+    if (block >= fs_total_blocks)
+        return false;
     uint32_t lba = blba(block);
     for (uint32_t i = 0; i < TFS_SPB; i++) {
         memcpy(mbuf, src4k + i * 512u, 512);
@@ -139,6 +158,8 @@ static bool bwrite(uint32_t block, const uint8_t *src4k) {
 }
 
 static bool bread(uint32_t block, uint8_t *dst4k) {
+    if (block >= fs_total_blocks)
+        return false;                    /* BUG-053: central range check */
     uint32_t lba = blba(block);
     for (uint32_t i = 0; i < TFS_SPB; i++) {
         if (!blk_read(lba + i, 1, mbuf))
@@ -148,26 +169,36 @@ static bool bread(uint32_t block, uint8_t *dst4k) {
     return true;
 }
 
-/* write one 512B sector with readback verification (metadata only) */
+/* write one 512B sector with readback verification (metadata only).
+ * BUG-049: snapshot the expected bytes first - sb_write_both passes
+ * mbuf itself as src, so comparing against src after the readback used
+ * to compare mbuf with itself (the verify was a no-op) and a mismatch
+ * still returned true. */
 static bool wsec_verify(uint32_t lba, const uint8_t *src) {
-    memcpy(mbuf, src, 512);
+    uint8_t expect[512];
+    memcpy(expect, src, 512);
+    memcpy(mbuf, expect, 512);
     if (!blk_write(lba, 1, mbuf))
         return false;
     if (!blk_read(lba, 1, mbuf))
         return false;
-    if (memcmp(mbuf, src, 512) != 0)
+    if (memcmp(mbuf, expect, 512) != 0) {
         kprintf("[tfsd] verify: sector %u readback mismatch\n", lba);
+        return false;
+    }
     return true;
 }
 
 /* ---- superblock ---- */
-static void sb_encode(uint8_t *s) {
+/* explicit-geometry encoder: tfsd_resize writes the SB pair with the NEW
+ * totals while the live statics still carry the old ones */
+static void sb_encode_geom(uint8_t *s, uint32_t total, uint32_t data) {
     memset(s, 0, 512);
     memcpy(s, TFS_MAGIC, 4);
     memcpy(s + 4, TFS_LABEL, 4);
     wr32(s + 8,  TFS_VERSION);
     wr32(s + 12, TFS_BLOCK);
-    wr32(s + 16, TFS_TOTAL_BLOCKS);
+    wr32(s + 16, total);
     wr32(s + 20, sb.free_blocks);
     wr32(s + 24, TFS_INODES);
     wr32(s + 28, sb.inode_used);
@@ -176,11 +207,15 @@ static void sb_encode(uint8_t *s) {
     wr32(s + 40, ITBL_BLOCK);
     wr32(s + 44, ITBL_BLOCKS);
     wr32(s + 48, DATA_BLOCK);
-    wr32(s + 52, DATA_BLOCKS);
+    wr32(s + 52, data);
     wr32(s + 56, TFS_ROOT_INO);
     wr32(s + 60, sb.state);
     wr32(s + 64, sb.jseq);
     wr32(s + 508, crc32(s, 508));
+}
+
+static void sb_encode(uint8_t *s) {
+    sb_encode_geom(s, fs_total_blocks, fs_data_blocks);
 }
 
 static bool sb_decode(const uint8_t *s) {
@@ -188,11 +223,11 @@ static bool sb_decode(const uint8_t *s) {
         return false;
     if (rd32(s + 8) != TFS_VERSION || rd32(s + 12) != TFS_BLOCK)
         return false;
-    if (rd32(s + 16) != TFS_TOTAL_BLOCKS || rd32(s + 24) != TFS_INODES)
+    if (rd32(s + 16) != fs_total_blocks || rd32(s + 24) != TFS_INODES)
         return false;
     if (rd32(s + 32) != JRNL_BLOCK || rd32(s + 36) != JRNL_BLOCKS ||
         rd32(s + 40) != ITBL_BLOCK || rd32(s + 44) != ITBL_BLOCKS ||
-        rd32(s + 48) != DATA_BLOCK || rd32(s + 52) != DATA_BLOCKS ||
+        rd32(s + 48) != DATA_BLOCK || rd32(s + 52) != fs_data_blocks ||
         rd32(s + 56) != TFS_ROOT_INO)
         return false;
     if (crc32(s, 508) != rd32(s + 508))
@@ -270,7 +305,8 @@ static bool stage_itbl_block(uint32_t ino) {
 }
 
 /* ---- journal (redo WAL) ---- */
-/* header block: "JRNL", seq, nentries, commit, crc(lbas), lbas[16] */
+/* header block: "JRNL", seq, nentries, commit, crc(lbas), lbas[16],
+ * crc(payload i) at +84, crc(header 0..148) at +148 (BUG-058) */
 static bool journal_write_header(uint32_t seq, uint32_t n, bool commit) {
     uint8_t hdr[512];
     memset(hdr, 0, sizeof(hdr));
@@ -281,6 +317,11 @@ static bool journal_write_header(uint32_t seq, uint32_t n, bool commit) {
     wr32(hdr + 16, crc32(tx_lba, n * 4u));
     for (uint32_t i = 0; i < n && i < TFS_TX_MAX; i++)
         wr32(hdr + 20 + i * 4u, tx_lba[i]);
+    /* BUG-058: the old header protected only the target list - a torn
+     * payload write used to be replayed as trusted garbage */
+    for (uint32_t i = 0; i < n && i < TFS_TX_MAX; i++)
+        wr32(hdr + 84 + i * 4u, crc32(tx_pay[i], TFS_BLOCK));
+    wr32(hdr + 148, crc32(hdr, 148));
     return wsec_verify(blba(JRNL_BLOCK), hdr);
 }
 
@@ -289,6 +330,13 @@ static bool journal_write_payloads(uint32_t n) {
         if (!bwrite(JRNL_BLOCK + 1u + i, tx_pay[i]))
             return false;
     return true;
+}
+
+/* BUG-053: the journal may only ever target inode-table or data-region
+ * blocks - replaying into the boot area / superblock is rejected */
+static bool tx_target_ok(uint32_t b) {
+    return (b >= ITBL_BLOCK && b < ITBL_BLOCK + ITBL_BLOCKS) ||
+           (b >= DATA_BLOCK && b < fs_total_blocks);
 }
 
 /* replay a committed transaction that never reached its final blocks */
@@ -301,6 +349,8 @@ static bool journal_replay(void) {
     uint32_t n   = rd32(blkbuf + 8);
     uint32_t com = rd32(blkbuf + 12);
     uint32_t crc = rd32(blkbuf + 16);
+    if (crc32(blkbuf, 148) != rd32(blkbuf + 148))
+        return true;                     /* torn / legacy header - ignore */
     if (n == 0 || n > TFS_TX_MAX)
         return true;
     if (crc != crc32(blkbuf + 20, n * 4u))
@@ -311,8 +361,17 @@ static bool journal_replay(void) {
         return true;                     /* already checkpointed          */
     for (uint32_t i = 0; i < n; i++) {
         uint32_t target = rd32(blkbuf + 20 + i * 4u);
+        if (!tx_target_ok(target)) {
+            kprintf("[tfsd] journal: illegal target %u - kept for retry\n",
+                    target);
+            return false;                /* BUG-053: never write OOB      */
+        }
         if (!bread(JRNL_BLOCK + 1u + i, ibuf))
             return false;
+        if (crc32(ibuf, TFS_BLOCK) != rd32(blkbuf + 84 + i * 4u)) {
+            kprintf("[tfsd] journal: payload %u CRC mismatch - kept\n", i);
+            return false;                /* BUG-058: torn payload         */
+        }
         if (!bwrite(target, ibuf))
             return false;
     }
@@ -328,6 +387,10 @@ static bool journal_replay(void) {
 static bool tx_add(uint32_t block, const uint8_t *img4k) {
     if (tx_n >= TFS_TX_MAX)
         return false;
+    if (!tx_target_ok(block)) {          /* BUG-053: reject at staging too */
+        kprintf("[tfsd] tx: reject block %u\n", block);
+        return false;
+    }
     tx_lba[tx_n] = block;
     memcpy(tx_pay[tx_n], img4k, TFS_BLOCK);
     tx_n++;
@@ -359,15 +422,20 @@ static bool tx_flush(bool apply) {
     memset(tx_itbl_staged, 0, sizeof(tx_itbl_staged));
     if (!apply)
         return true;
-    bool ok = true;
+    /* BUG-051: only checkpoint a fully applied transaction. The old code
+     * advanced jseq and cleared state even when a destination write
+     * failed, making the partially applied tx unrecoverable; now the
+     * journal is kept (state stays 1) so the next mount replays every
+     * block of it. */
     for (uint32_t i = 0; i < n; i++)
-        if (!bwrite(tx_lba[i], tx_pay[i]))
-            ok = false;
+        if (!bwrite(tx_lba[i], tx_pay[i])) {
+            kprintf("[tfsd] tx: apply failed on block %u - journal kept\n",
+                    tx_lba[i]);
+            return false;
+        }
     sb.jseq++;
     sb.state = 0;
-    if (!sb_write_both())
-        ok = false;
-    return ok;
+    return sb_write_both();
 }
 
 /* ---- derived free-block bitmap (never stored on disk) ---- */
@@ -378,7 +446,7 @@ static void bmp_free(uint32_t rel) {
     freebmp[rel >> 3] |= (uint8_t)(1u << (rel & 7));
 }
 static int32_t bmp_alloc(void) {
-    for (uint32_t i = 0; i < DATA_BLOCKS; i++)
+    for (uint32_t i = 0; i < fs_data_blocks; i++)
         if (freebmp[i >> 3] & (1u << (i & 7))) {
             bmp_mark(i);
             return (int32_t)i;
@@ -392,20 +460,26 @@ static uint32_t inode_nblocks(const tinode_t *in) {
                : in->size / TFS_BLOCK;
 }
 
-/* walk every data block an inode references (bitmap build / free) */
+/* walk every data block an inode references (bitmap build / free).
+ * BUG-053: direct refs used to be marked with no range check at all -
+ * direct[n] < DATA_BLOCK underflowed the subtraction and wrote outside
+ * freebmp (memory corruption); garbage refs now fail the walk. */
 static bool inode_walk_blocks(tinode_t *in, bool mark) {
     uint32_t nb = inode_nblocks(in);
     bool indirect_loaded = false;
     for (uint32_t n = 0; n < nb; n++) {
         if (n < TFS_NDIRECT) {
+            uint32_t bno = in->direct[n];
+            if (bno < DATA_BLOCK || bno >= fs_total_blocks)
+                return false;
             if (mark)
-                bmp_mark(in->direct[n] - DATA_BLOCK);
+                bmp_mark(bno - DATA_BLOCK);
             else
-                bmp_free(in->direct[n] - DATA_BLOCK);
+                bmp_free(bno - DATA_BLOCK);
             continue;
         }
         if (n == TFS_NDIRECT) {
-            if (in->indirect == 0)
+            if (in->indirect < DATA_BLOCK || in->indirect >= fs_total_blocks)
                 return false;
             if (mark)
                 bmp_mark(in->indirect - DATA_BLOCK);
@@ -418,7 +492,7 @@ static bool inode_walk_blocks(tinode_t *in, bool mark) {
         if (!indirect_loaded)
             return false;
         uint32_t bno = rd32(ibuf + (n - TFS_NDIRECT) * 4u);
-        if (bno < DATA_BLOCK || bno >= TFS_TOTAL_BLOCKS)
+        if (bno < DATA_BLOCK || bno >= fs_total_blocks)
             return false;
         if (mark)
             bmp_mark(bno - DATA_BLOCK);
@@ -428,16 +502,72 @@ static bool inode_walk_blocks(tinode_t *in, bool mark) {
     return true;
 }
 
-static void bitmap_rebuild(void) {
+/* BUG-055: a walk failure used to be ignored here - blocks skipped by a
+ * failed indirect read stayed "free" in the bitmap and could be handed
+ * out twice; the caller (mount) now refuses to continue on failure.
+ * v2: blocks owned by OTHER TDF partitions (the ring-3 archive inside
+ * the TFS range) are forced used so the allocator can never hand them
+ * to a file. */
+static bool bitmap_rebuild(void) {
     memset(freebmp, 0xFF, sizeof(freebmp));
     for (uint32_t i = 0; i < TFS_INODES; i++)
         if (icache[i].used)
-            inode_walk_blocks(&icache[i], true);
+            if (!inode_walk_blocks(&icache[i], true)) {
+                kprintf("[tfsd] bitmap: walk failed on inode %u\n", i);
+                return false;
+            }
+    for (uint32_t i = 0; i < fs_data_blocks; i++)
+        if (protp[i >> 3] & (1u << (i & 7)))
+            freebmp[i >> 3] &= (uint8_t)~(1u << (i & 7));
     uint32_t free_cnt = 0;
-    for (uint32_t i = 0; i < DATA_BLOCKS; i++)
+    for (uint32_t i = 0; i < fs_data_blocks; i++)
         if (freebmp[i >> 3] & (1u << (i & 7)))
             free_cnt++;
     sb.free_blocks = free_cnt;
+    return true;
+}
+
+/* v2 geometry: legacy constants, overridden by the TDF partition table
+ * when the disk carries one; data blocks overlapped by other partitions
+ * are permanently protected in the allocator bitmap */
+static void fs_geometry_apply(void) {
+    fs_start = TFS_START_LBA;
+    fs_total_blocks = TFS_TOTAL_BLOCKS_MAX;
+    fs_data_blocks = DATA_BLOCKS_MAX;
+    memset(protp, 0, sizeof(protp));
+    if (!tdf_load())
+        return;                          /* legacy layout (no TDF)        */
+    const tdf_part_t *p = tdf_find(TDF_P_TFS);
+    if (!p) {
+        kprintf("[tfsd] TDF: no TFS partition - legacy geometry\n");
+        return;
+    }
+    fs_start = p->start_lba;
+    fs_total_blocks = p->size_lbas / TFS_SPB;
+    fs_data_blocks = fs_total_blocks - DATA_BLOCK;
+    uint32_t prot = 0;
+    for (unsigned i = 0; i < tdf_part_count(); i++) {
+        const tdf_part_t *q = tdf_part(i);
+        if (q->type == TDF_P_TFS)
+            continue;
+        uint64_t s = q->start_lba, e = s + q->size_lbas;
+        uint64_t fs_end = (uint64_t)fs_start + fs_total_blocks * TFS_SPB;
+        if (e <= fs_start || s >= fs_end)
+            continue;
+        uint64_t b0 = (s < fs_start ? fs_start : s) - fs_start;
+        uint64_t b1 = (e > fs_end ? fs_end : e) - fs_start;
+        b0 /= TFS_SPB;
+        b1 = (b1 + TFS_SPB - 1) / TFS_SPB;
+        for (uint32_t b = (uint32_t)b0; b < b1; b++) {
+            if (b < DATA_BLOCK || b >= fs_total_blocks)
+                continue;
+            uint32_t rel = b - DATA_BLOCK;
+            protp[rel >> 3] |= (uint8_t)(1u << (rel & 7));
+            prot++;
+        }
+    }
+    kprintf("[tfsd] TDF: TFS at LBA %u (%u block(s), %u reserved for "
+            "other partitions)\n", fs_start, fs_total_blocks, prot);
 }
 
 /* ---- directory helpers (dirs stay direct-only: <= 12 blocks) ---- */
@@ -573,7 +703,9 @@ static bool dir_remove(uint32_t dir_ino, const char *name) {
 /* mount-time repair: a quarantined inode may leave a dirent pointing
  * at its slot; the slot must not be reused while referenced, so every
  * directory is scanned and dangling entries are dropped (fsck-lite).
- * runs before the derived bitmap exists - writes go straight to disk */
+ * runs after journal recovery - the rewrite now goes through the
+ * transaction engine (BUG-057) instead of raw bwrite, so a crash mid
+ * repair cannot leave a half-rewritten directory. */
 static void repair_remove_dirent(uint32_t dir_ino, uint32_t target) {
     tinode_t *d = &icache[dir_ino];
     uint32_t nb = d->size / TFS_BLOCK;
@@ -607,6 +739,7 @@ static void repair_remove_dirent(uint32_t dir_ino, uint32_t target) {
     kprintf("[tfsd] repair: dropping dirent for quarantined inode %u\n",
             target);
     uint32_t newnb = (cnt + TFS_DIR_PER_BLK - 1) / TFS_DIR_PER_BLK;
+    tx_reset();
     for (uint32_t idx = 0; idx < newnb; idx++) {
         memset(blkbuf, 0, TFS_BLOCK);
         for (uint32_t k = 0; k < TFS_DIR_PER_BLK; k++) {
@@ -618,17 +751,15 @@ static void repair_remove_dirent(uint32_t dir_ino, uint32_t target) {
             e[4] = dirtmp[ei].nlen;
             memcpy(e + 8, dirtmp[ei].name, dirtmp[ei].nlen);
         }
-        if (!bwrite(oldb[idx], blkbuf))
+        if (!tx_add(oldb[idx], blkbuf))
             return;
         d->direct[idx] = oldb[idx];
     }
     for (uint32_t idx = newnb; idx < nb; idx++)
         d->direct[idx] = 0;
     d->size = newnb * TFS_BLOCK;
-    for (uint32_t k = 0; k < TFS_INO_PER_BLK; k++)
-        ino_encode(&icache[(dir_ino / TFS_INO_PER_BLK) * TFS_INO_PER_BLK + k],
-                   blkbuf + k * TFS_INODE_SIZE);
-    bwrite(itbl_block_of(dir_ino), blkbuf);
+    if (!stage_itbl_block(dir_ino) || !tx_flush(true))
+        kprintf("[tfsd] repair: journal commit failed\n");
 }
 
 /* ---- path resolution (PATH_MAX 255, components NAME_MAX 255) ---- */
@@ -709,6 +840,8 @@ static bool put_ex(const char *path, const void *data, uint32_t len,
                    bool apply) {
     if (!mounted || !data)
         return false;
+    if (len > TFS_MAX_FILE)
+        return false;        /* BUG-059: len + TFS_BLOCK - 1 must not wrap */
     uint32_t parent;
     char base[TFS_NAME_MAX];
     if (!split_parent(path, &parent, base))
@@ -724,14 +857,34 @@ static bool put_ex(const char *path, const void *data, uint32_t len,
         child = (uint32_t)ino;
     }
     tinode_t *in = &icache[child];
-    if (existed && inode_nblocks(in) > 0)
-        inode_walk_blocks(in, false);    /* release overwritten blocks    */
+    /* BUG-052: overwrite is copy-on-write now. The old code freed the
+     * previous blocks up front, so bmp_alloc handed the very same blocks
+     * right back and a crash during a multi-tx overwrite mixed old and
+     * new content on disk. The old image stays allocated until the new
+     * one is fully committed, then it is released. */
+    static tinode_t old_in;              /* rollback + free-after-commit  */
+    static uint32_t old_indp[TFS_IND_N]; /* old indirect block pointers   */
+    static uint8_t  oldind_img[TFS_BLOCK];
+    uint32_t old_nb = existed ? inode_nblocks(in) : 0;
+    uint32_t old_indp_n = 0;
+    if (existed) {
+        memcpy(&old_in, in, sizeof(old_in));
+        if (old_nb > TFS_NDIRECT) {
+            if (!bread(old_in.indirect, oldind_img))
+                return false;            /* old file stays untouched      */
+            for (uint32_t i = TFS_NDIRECT; i < old_nb; i++)
+                old_indp[old_indp_n++] =
+                    rd32(oldind_img + (i - TFS_NDIRECT) * 4u);
+        }
+    }
 
     uint32_t nb = (len + TFS_BLOCK - 1) / TFS_BLOCK;
     if (nb > TFS_NDIRECT + TFS_IND_N)
         return false;                    /* > ~4 MB (v1 limit)            */
-    if (!apply && nb > TFS_TX_MAX - 3u)
-        return false;                    /* crash-sim must be a single tx */
+    /* crash-sim must be a single tx: 12 data + dirent + child/parent
+     * inode blocks must fit (BUG-054 stages the parent inode too) */
+    if (!apply && nb > TFS_TX_MAX - 4u)
+        return false;
     static uint32_t indents[TFS_IND_N];
     uint32_t ind_bno = 0;
     if (nb > TFS_NDIRECT) {
@@ -763,7 +916,7 @@ static bool put_ex(const char *path, const void *data, uint32_t len,
         sb.inode_used++;
 
     /* allocate + stage data blocks (data txs capped at 12 entries so
-     * the final tx always has room for indirect + dirent + inode) */
+     * the final tx always has room for indirect + dirent + 2 inodes) */
     tx_reset();
     bool ok = true;
     for (uint32_t i = 0; i < nb; i++) {
@@ -800,10 +953,34 @@ static bool put_ex(const char *path, const void *data, uint32_t len,
         ok = dir_add(parent, base, child);   /* overwrite keeps dirent  */
     if (ok)
         ok = stage_itbl_block(child);
+    if (ok && !existed)
+        ok = stage_itbl_block(parent);   /* BUG-054: dir_add may grow it  */
     if (ok)
         ok = tx_flush(apply);
-    else
+    if (ok && apply && existed) {
+        /* commit done - release the overwritten blocks (BUG-052) */
+        for (uint32_t i = 0; i < old_nb; i++) {
+            uint32_t b = i < TFS_NDIRECT ? old_in.direct[i]
+                                         : old_indp[i - TFS_NDIRECT];
+            if (b >= DATA_BLOCK && b < fs_total_blocks)
+                bmp_free(b - DATA_BLOCK);
+        }
+        if (old_nb > TFS_NDIRECT && old_in.indirect >= DATA_BLOCK &&
+            old_in.indirect < fs_total_blocks)
+            bmp_free(old_in.indirect - DATA_BLOCK);
+    }
+    if (!ok) {
         tx_n = 0;
+        /* roll the cache back to the last committed state: reads after
+         * a failed put keep serving the old file, not staged blocks */
+        if (existed)
+            memcpy(in, &old_in, sizeof(*in));
+        else {
+            memset(in, 0, sizeof(*in));
+            sb.inode_used--;
+        }
+        iblk_dirty[child / TFS_INO_PER_BLK] = true;
+    }
     return ok;
 }
 
@@ -933,7 +1110,9 @@ static bool tfsd_delete_impl(const char *path) {
     memset(in, 0, sizeof(*in));
     iblk_dirty[child / TFS_INO_PER_BLK] = true;
     sb.inode_used--;
-    if (!stage_itbl_block(child)) {
+    /* BUG-054: dir_remove may shrink the parent (size/direct[]) - its
+     * inode block must be journaled too, not just the child's */
+    if (!stage_itbl_block(child) || !stage_itbl_block(parent)) {
         tx_n = 0;
         return false;
     }
@@ -1010,7 +1189,7 @@ static bool tfsd_rmdir_impl(const char *path) {
     memset(in, 0, sizeof(*in));
     iblk_dirty[child / TFS_INO_PER_BLK] = true;
     sb.inode_used--;
-    if (!stage_itbl_block(child)) {
+    if (!stage_itbl_block(child) || !stage_itbl_block(parent)) {
         tx_n = 0;
         return false;
     }
@@ -1018,14 +1197,18 @@ static bool tfsd_rmdir_impl(const char *path) {
 }
 
 unsigned tfsd_dir_entries(const char *path) {
-    if (!mounted)
-        return 0;
-    uint32_t ino;
-    if (!resolve_full(path, &ino))
-        return 0;
-    if (icache[ino].mode != TFS_MODE_DIR)
-        return 0;
-    return dir_count(ino);
+    /* BUG-060: this was the one public entry point running without
+     * fs_lock while other tasks mutate the icache/dirents */
+    spin_lock(&fs_lock);
+    unsigned r = 0;
+    if (mounted) {
+        uint32_t ino;
+        if (resolve_full(path, &ino) &&
+            icache[ino].mode == TFS_MODE_DIR)
+            r = dir_count(ino);
+    }
+    spin_unlock(&fs_lock);
+    return r;
 }
 
 bool tfsd_list(const char *path, tfsd_ent_t *out, unsigned max,
@@ -1088,6 +1271,127 @@ static uint32_t tfsd_used_bytes_impl(void) {
 
 bool tfsd_mounted(void) { return mounted; }
 bool tfsd_fresh_format(void) { return mounted && fresh; }
+uint32_t tfsd_fs_start_lba(void) { return mounted ? fs_start : 0; }
+
+/* v2.1 disk manager: resize the MOUNTED TFS partition. The label must
+ * match the partition's TDF entry. Shrink refuses while any referenced
+ * data block sits beyond the new size; grow refuses ranges claimed by
+ * data partitions (nested system partitions like USERARC are tolerated
+ * and get allocator protection again via the remount). The superblock
+ * pair is rewritten with the new geometry, the TDF entry is committed,
+ * and a full remount re-derives allocator state from the new layout. */
+bool tfsd_resize(const char *label, uint32_t size_lbas) {
+    spin_lock(&fs_lock);
+    bool ok = false;
+    if (!mounted || !blk_count() || !label) {
+        kprintf("[tfsd] resize: not mounted\n");
+        goto out;
+    }
+    int idx = -1;
+    for (unsigned i = 0; i < tdf_part_count(); i++) {
+        const tdf_part_t *q = tdf_part(i);
+        if (q->type == TDF_P_TFS && q->start_lba == fs_start &&
+            strcmp(q->label, label) == 0)
+            idx = (int)i;
+    }
+    if (idx < 0) {
+        kprintf("[tfsd] resize: no TFS entry '%s' at the mount point "
+                "(fs_start=%u, mounted=%u)\n", label, fs_start, mounted);
+        for (unsigned i = 0; i < tdf_part_count(); i++) {
+            const tdf_part_t *q = tdf_part(i);
+            kprintf("[tfsd] resize: entry %u: type %u start %u '%s'\n",
+                    i, q->type, q->start_lba, q->label);
+        }
+        goto out;
+    }
+    const tdf_part_t *p = tdf_part((unsigned)idx);
+    uint32_t cur_lbas = p->size_lbas;
+    size_lbas = size_lbas / TFS_SPB * TFS_SPB;
+    if (size_lbas == cur_lbas) {
+        kprintf("[tfsd] resize: %s already %u LBA(s)\n", label, cur_lbas);
+        ok = true;
+        goto out;
+    }
+    if (size_lbas < 1024) {
+        kprintf("[tfsd] resize: minimum 1024 LBA(s)\n");
+        goto out;
+    }
+    uint32_t new_total = size_lbas / TFS_SPB;
+    uint32_t new_data = new_total - DATA_BLOCK;
+    if (new_data < fs_data_blocks) {
+        /* shrink: every referenced data block must survive the cut */
+        uint32_t hi = 0;
+        bool walk_ok = true;
+        for (uint32_t i = 0; i < TFS_INODES && walk_ok; i++) {
+            tinode_t *in = &icache[i];
+            if (!in->used || in->mode != TFS_MODE_REG)
+                continue;
+            uint32_t nb = inode_nblocks(in);
+            for (uint32_t n = 0; n < nb && n < TFS_NDIRECT; n++)
+                if (in->direct[n] >= DATA_BLOCK &&
+                    in->direct[n] - DATA_BLOCK + 1u > hi)
+                    hi = in->direct[n] - DATA_BLOCK + 1u;
+            if (nb > TFS_NDIRECT) {
+                if (in->indirect < DATA_BLOCK || !bread(in->indirect, ibuf)) {
+                    walk_ok = false;     /* conservative: refuse to cut  */
+                    break;
+                }
+                for (uint32_t n = TFS_NDIRECT; n < nb; n++) {
+                    uint32_t bno = rd32(ibuf + (n - TFS_NDIRECT) * 4u);
+                    if (bno >= DATA_BLOCK && bno - DATA_BLOCK + 1u > hi)
+                        hi = bno - DATA_BLOCK + 1u;
+                }
+            }
+        }
+        if (!walk_ok) {
+            kprintf("[tfsd] resize: cannot verify data extent\n");
+            goto out;
+        }
+        if (hi > new_data) {
+            kprintf("[tfsd] resize: data reaches block %u, new size "
+                    "holds %u - move or delete files first\n",
+                    hi, new_data);
+            goto out;
+        }
+    } else if (new_data > fs_data_blocks) {
+        /* grow: data partitions never nest - refuse their ranges */
+        uint64_t new_end = (uint64_t)fs_start + size_lbas;
+        for (unsigned i = 0; i < tdf_part_count(); i++) {
+            const tdf_part_t *q = tdf_part(i);
+            if ((int)i == idx)
+                continue;
+            uint64_t s = q->start_lba, e = s + q->size_lbas;
+            if (q->type > TDF_P_USERARC && fs_start < e && s < new_end) {
+                kprintf("[tfsd] resize: growth collides with '%s'\n",
+                        q->label);
+                goto out;
+            }
+        }
+    }
+    {
+        uint8_t sbuf[512];
+        sb_encode_geom(sbuf, new_total, new_data);
+        memcpy(mbuf, sbuf, 512);
+        if (!wsec_verify(blba(SB_BLOCK), mbuf) ||
+            !wsec_verify(blba(SB_MIRROR_BLOCK), mbuf)) {
+            kprintf("[tfsd] resize: superblock rewrite failed\n");
+            goto out;
+        }
+    }
+    if (!tdf_entry_set_size((unsigned)idx, size_lbas)) {
+        kprintf("[tfsd] resize: TDF commit failed\n");
+        goto out;
+    }
+    mounted = false;                     /* re-derive everything: allocator,
+                                            partition protection, SB cache */
+    fresh = false;
+    ok = tfsd_mount() && mounted;
+    kprintf("[tfsd] resize: %s -> %u LBA(s): %s\n", label, size_lbas,
+            ok ? "ok" : "remount failed");
+out:
+    spin_unlock(&fs_lock);
+    return ok;
+}
 
 bool tfsd_mount(void) {
     if (mounted)
@@ -1096,7 +1400,7 @@ bool tfsd_mount(void) {
     crc32_init();
     if (!blk_count())
         return false;
-    fs_start = TFS_START_LBA;
+    fs_geometry_apply();                 /* legacy layout or TDF (v2)     */
 
     /* superblock: primary, then mirrored copy */
     bool have_sb = false;
@@ -1106,7 +1410,29 @@ bool tfsd_mount(void) {
              sb_decode(mbuf))
         have_sb = true;                  /* mirror wins, primary rebuilt  */
     if (!have_sb) {
-        sb.free_blocks = DATA_BLOCKS;
+        /* BUG-056: only BLANK media is auto-formatted. Blank means the
+         * superblocks AND the inode-table/journal areas are entirely
+         * zero or FF - a wiped superblock pair on an otherwise intact
+         * filesystem must not silently erase the disk (the mount
+         * refuses and an explicit format action is required). */
+        static const uint32_t probe[4] = { SB_BLOCK, SB_MIRROR_BLOCK,
+                                           JRNL_BLOCK, ITBL_BLOCK };
+        bool blank = true;
+        for (uint32_t s = 0; s < 4 && blank; s++) {
+            if (!blk_read(blba(probe[s]), 1, mbuf))
+                return false;
+            for (uint32_t i = 0; i < 512; i++)
+                if (mbuf[i] != 0x00 && mbuf[i] != 0xFF) {
+                    blank = false;
+                    break;
+                }
+        }
+        if (!blank) {
+            kprintf("[tfsd] mount: superblocks damaged, media not blank "
+                    "- refusing to format\n");
+            return false;
+        }
+        sb.free_blocks = fs_data_blocks;
         sb.inode_used = 0;
         sb.state = 0;
         sb.jseq = 0;
@@ -1121,10 +1447,17 @@ bool tfsd_mount(void) {
         fresh = true;
     }
 
-    /* journal recovery before anything else is trusted */
-    if (sb.state == 1)
-        journal_replay();
-    if (sb.state == 1) {                 /* uncommitted tx: discard       */
+    /* journal recovery before anything else is trusted.
+     * BUG-050: a FAILED replay must never fall through to the discard
+     * path below - that used to wipe a committed transaction just
+     * because one of its blocks could not be read or written this
+     * time. Fail the mount instead; state stays 1 so the next mount
+     * retries the very same transaction. */
+    if (sb.state == 1 && !journal_replay()) {
+        kprintf("[tfsd] mount: journal replay failed - kept for retry\n");
+        return false;
+    }
+    if (sb.state == 1) {                 /* uncommitted/torn tx: discard  */
         sb.state = 0;
         sb_write_both();
     }
@@ -1177,7 +1510,9 @@ bool tfsd_mount(void) {
                 repair_remove_dirent(i, badq[qi]);
 
     /* allocator state is derived, never stored */
-    bitmap_rebuild();
+    if (!bitmap_rebuild())               /* BUG-055: never mount on a
+                                            half-built allocation map   */
+        return false;
     uint32_t used = 0;
     for (uint32_t i = 0; i < TFS_INODES; i++)
         if (icache[i].used)
@@ -1187,10 +1522,46 @@ bool tfsd_mount(void) {
     mounted = true;
     kprintf("[tfsd] mounted: %u x 4K blocks (%u data, %u free), "
             "%u inodes (%u used), journal seq %u%s\n",
-            TFS_TOTAL_BLOCKS, DATA_BLOCKS, sb.free_blocks,
+            fs_total_blocks, fs_data_blocks, sb.free_blocks,
             TFS_INODES, sb.inode_used, sb.jseq,
             fresh ? ", fresh format" : "");
     return true;
+}
+
+/* v2: creating a fresh filesystem is explicit now (mount refuses to
+ * erase a non-blank disk). Wipes the metadata regions and remounts;
+ * the fresh flag is set so the store reseeds. Format is only allowed
+ * through this call - the shell asks for it via SYS_FS_FORMAT. */
+bool tfsd_format(void) {
+    spin_lock(&fs_lock);
+    bool ok = false;
+    mounted = false;                     /* caches die with the format    */
+    crc32_init();
+    if (blk_count()) {
+        fs_geometry_apply();
+        memset(blkbuf, 0, TFS_BLOCK);
+        bool wiped = true;
+        for (uint32_t b = 0; b < ITBL_BLOCKS && wiped; b++)
+            if (!bwrite(ITBL_BLOCK + b, blkbuf))
+                wiped = false;
+        if (wiped)
+            wiped = bwrite(JRNL_BLOCK, blkbuf);
+        if (wiped) {
+            sb.free_blocks = fs_data_blocks;
+            sb.inode_used = 0;
+            sb.state = 0;
+            sb.jseq = 0;
+            wiped = sb_write_both();
+        }
+        if (wiped)
+            ok = tfsd_mount();           /* clean mount over fresh SB     */
+        if (ok)
+            fresh = true;                /* the store reseeds on this     */
+        kprintf("[tfsd] format: %s\n", ok ? "filesystem re-created"
+                                          : "failed");
+    }
+    spin_unlock(&fs_lock);
+    return ok;
 }
 
 bool tfsd_remount(void) {

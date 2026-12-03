@@ -14,7 +14,7 @@ media), which stage2.asm resolves against the live BIOS block size
 bootloader/BIOS zone, so the kernel image can never overlap boot
 structures on either media.
 """
-import sys, os, struct
+import sys, os, struct, zlib
 
 STAGE1 = "asm/stage1.bin"
 STAGE2 = "asm/stage2.bin"
@@ -29,6 +29,7 @@ ISO_LOADER_LBA = 24
 ISO_KERNEL_LBA = KERNEL_BYTE_OFFSET // BLOCK  # 16384 (2048B blocks)
 USER_BYTE_OFFSET = 0x3000000              # 48 MiB = ATA LBA 0x18000 (512B)
 ISO_USER_LBA = USER_BYTE_OFFSET // BLOCK  # 24576 (2048B blocks)
+TDF_LBA = 9                               # stage1=0, stage2=1..8, TDF header=9
 USER_PROGS    = ["hello", "fsdemo", "sh", "forkdemo", "fddemo", "clockdemo", "pingdemo"]       # ring-3 programs (build order)
 USER_BASE     = 0x10000000                # first program VA slot
 USER_STRIDE   = 0x100000                  # 1 MiB per program
@@ -38,30 +39,85 @@ def pad(b, size):
     assert len(b) <= size, f"image part {len(b)} > {size} bytes"
     return b + b"\x00" * (size - len(b))
 
+def elf_memsz(path):
+    """memory image size (payload + bss) from the ELF program headers:
+    max(vaddr + memsz) over PT_LOAD, minus the link base. The flat .bin
+    carries no bss - without this the loader under-maps programs whose
+    static buffers cross the last payload page."""
+    import struct as _s
+    with open(path, "rb") as f:
+        d = f.read()
+    if d[:4] != b"\x7fELF" or len(d) < 0x40:
+        return 0
+    phoff = _s.unpack_from("<Q", d, 0x20)[0]
+    phentsize, phnum = _s.unpack_from("<HH", d, 0x36)
+    lo, hi = None, 0
+    for i in range(phnum):
+        off = phoff + i * phentsize
+        if off + 56 > len(d):
+            break
+        if _s.unpack_from("<I", d, off)[0] != 1:   # PT_LOAD
+            continue
+        vaddr = _s.unpack_from("<Q", d, off + 16)[0]
+        memsz = _s.unpack_from("<Q", d, off + 40)[0]
+        if memsz == 0:          # the linker emits empty phantom LOADs
+            continue            # with vaddr 0 - they would zero the base
+        lo = vaddr if lo is None else min(lo, vaddr)
+        hi = max(hi, vaddr + memsz)
+    return hi - lo if lo is not None else 0
+
 def build_user_blob(prog_bins):
     """user archive v2 (magic TVRA): header sector + directory sector +
     concatenated flat payloads. One 1 MiB VA slot per program, entry VA
     stored in the directory (mirrored by user/uload.c)."""
     hdr = struct.pack("<IIII", 0x41525654, 2, len(prog_bins), 0)
     ents, payload, off = b"", b"", 2      # dir at sector 1, payload at 2
-    for name, data in prog_bins:
-        assert 0 < len(data) <= 15 * 512, f"user program {name} too big"
+    for name, data, memsz in prog_bins:
+        assert 0 < len(data) <= 31 * 512, f"user program {name} too big"
+        assert memsz >= len(data), f"{name}: memsz smaller than payload"
         entry = USER_BASE + len(ents) // 36 * USER_STRIDE
         ents += name.encode().ljust(16, b"\x00")[:16]
         ents += struct.pack("<I", len(data))
         ents += struct.pack("<Q", entry)
-        ents += struct.pack("<II", off, 0)
+        ents += struct.pack("<II", off, memsz)
         payload += data + b"\x00" * ((-len(data)) % 512)
         off += (len(data) + 511) // 512
     ents += b"\x00" * ((-len(ents)) % 512)
     blob = hdr.ljust(512, b"\x00") + ents + payload
-    assert len(blob) <= 32 * 512, "user archive exceeds 32 sectors"
+    assert len(blob) <= 64 * 512, "user archive exceeds 64 sectors"
     return blob
+
+def build_tdf(img_total_lbas):
+    """TDF v1 header (fs/tdf.h): one 512B sector at LBA 9. The kernel
+    derives the filesystem and user-archive geometry from these entries
+    instead of hardcoded LBAs; partition sizes are reservations, so a
+    growing kernel or archive can never spill into a neighbour."""
+    parts = [
+        (1, 0, 0,           16,                        b"BOOT"),    # stage1+stage2+hdr
+        (2, 1, 0x10000,     0x1000,                    b"KERNEL"),  # 2 MiB res
+        (3, 1, 0x18000,     0x1000,                    b"USERARC"), # 2 MiB res
+        (4, 0, 0x11000,     img_total_lbas - 0x11000,  b"TFSD"),    # to disc end
+    ]
+    hdr = bytearray(512)
+    hdr[0:4] = b"TDF1"
+    struct.pack_into("<I", hdr, 4, 1)            # version
+    struct.pack_into("<I", hdr, 8, 512)          # sector size
+    struct.pack_into("<I", hdr, 12, img_total_lbas)
+    hdr[16:32] = b"TAVRIX-0200".ljust(16)        # serial
+    struct.pack_into("<I", hdr, 32, len(parts))
+    o = 36
+    for ptype, flags, start, size, label in parts:
+        struct.pack_into("<IIII", hdr, o, ptype, flags, start, size)
+        hdr[o + 16:o + 32] = label.ljust(16)[:16]
+        o += 32
+    struct.pack_into("<I", hdr, 508, zlib.crc32(bytes(hdr[:508])) & 0xFFFFFFFF)
+    return bytes(hdr)
 
 def build_img(stage1, stage2, kernel, user_blob):
     img = bytearray()
     img += stage1                              # LBA 0
     img += pad(stage2, 4096)                   # LBA 1..8
+    img += build_tdf(IMG_TOTAL_SIZE // 512)    # LBA 9 (TDF partition table)
     assert len(img) <= KERNEL_BYTE_OFFSET, "boot zone overflows LBA 0..0xFFFF"
     img += b"\x00" * (KERNEL_BYTE_OFFSET - len(img))
     img += kernel                              # byte 32 MiB = LBA 0x10000
@@ -231,7 +287,9 @@ def main():
     prog_bins = []
     for name in USER_PROGS:
         with open(os.path.join(base, f"user_{name}.bin"), "rb") as f:
-            prog_bins.append((name, f.read()))
+            data = f.read()
+        prog_bins.append((name, data,
+                          elf_memsz(os.path.join(base, f"user_{name}.elf"))))
     user_blob = build_user_blob(prog_bins)
     img = build_img(stage1, stage2, kernel, user_blob)
     with open(os.path.join(base, IMG_OUT), "wb") as f:

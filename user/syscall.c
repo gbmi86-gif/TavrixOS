@@ -23,6 +23,9 @@
 #include "../time/timer.h"
 #include "../time/clock.h"
 #include "../fs/tfsd.h"
+#include "../fs/tdf.h"
+#include "../fs/diskman.h"
+#include "../fs/store.h"
 #include "../drivers/net_e1000.h"
 #include "../memory/heap.h"
 #include "../cpu/spinlock.h"
@@ -132,6 +135,14 @@ static bool copy_user_str(char *dst, uint64_t uptr, uint32_t max) {
             return false;                  /* printable ASCII only */
     }
     return false;                          /* ran past the bound */
+}
+
+/* raw bounded copy out of user memory (disk-manager request structs) */
+static bool copy_user_bytes(void *dst, uint64_t uptr, uint32_t len) {
+    if (!user_mem_ok(uptr, len))
+        return false;
+    memcpy(dst, (const void *)(uintptr_t)uptr, len);
+    return true;
 }
 
 static void record_exit(const char *name, long code) {
@@ -320,6 +331,107 @@ static void syscall_handler(isr_frame_t *f) {
     case SYS_CLOCK:                        /* 0.18.0: ring-3 clock service */
         f->rax = (long)clock_now_ns();
         break;
+    case SYS_FS_FORMAT:                    /* 0.20.1: explicit mkfs - the
+                                              shell asks for it by name
+                                              ("format yes"); mount never
+                                              erases a disk on its own  */
+        f->rax = store_format() ? 0 : -1;
+        break;
+    case SYS_PARTCTL: {                    /* 0.20.2: TDF disk manager   */
+        long op = f->rdi;
+        if (op == 0) {                     /* list: tdf_part_t entries;
+                                              rdx = disk (0.20.4: default
+                                              disk stays 0)              */
+            unsigned dev = (unsigned)f->rdx;
+            unsigned n = dev ? tdf_tab_parts(dev) : tdf_part_count();
+            if (!f->rsi || !user_mem_ok(f->rsi, n * 32u)) {
+                f->rax = -1;
+                break;
+            }
+            uint8_t *u = (uint8_t *)(uintptr_t)f->rsi;
+            for (unsigned i = 0; i < n; i++)
+                memcpy(u + i * 32u,
+                       dev ? tdf_tab_part(dev, i) : tdf_part(i), 32);
+            f->rax = (long)n;
+            break;
+        }
+        if (op == 1 || op == 2) {          /* resize mounted TFS / create */
+            struct {
+                char     label[16];
+                uint32_t size_lbas;
+            } req;
+            if (!copy_user_bytes(&req, f->rsi, sizeof(req))) {
+                f->rax = -1;
+                break;
+            }
+            req.label[15] = 0;
+            f->rax = (op == 1 ? tfsd_resize(req.label, req.size_lbas)
+                              : tdf_create(req.label, req.size_lbas))
+                         ? 0 : -1;
+            break;
+        }
+        if (op == 3) {                     /* delete by label            */
+            char label[17];
+            if (!copy_user_bytes(label, f->rsi, 16)) {
+                f->rax = -1;
+                break;
+            }
+            label[16] = 0;
+            f->rax = tdf_delete(label) ? 0 : -1;
+            break;
+        }
+        if (op == 4) {                     /* 0.20.4: disk enumeration   */
+            struct {
+                char     name[16];
+                uint32_t lbas;
+                uint32_t nparts;
+                uint32_t flags;        /* bit0 = valid TDF            */
+                uint32_t rsvd;
+            } out[4];
+            unsigned nd = diskman_count();
+            if (nd > 4)
+                nd = 4;
+            for (unsigned d = 0; d < nd; d++) {
+                const char *nm = diskman_name(d);
+                for (unsigned k = 0; k < 16; k++)
+                    out[d].name[k] = nm && nm[k] ? nm[k] : 0;
+                out[d].lbas   = diskman_lbas(d);
+                out[d].nparts = tdf_tab_parts(d);
+                out[d].flags  = diskman_has_tdf(d) ? 1u : 0u;
+                out[d].rsvd   = 0;
+            }
+            if (!f->rsi || !user_mem_ok(f->rsi, nd * 32u)) {
+                f->rax = -1;
+                break;
+            }
+            memcpy((void *)(uintptr_t)f->rsi, out, nd * 32u);
+            f->rax = (long)nd;
+            break;
+        }
+        if (op >= 5 && op <= 7) {          /* 0.20.4: per-disk ops       */
+            struct {
+                char     label[16];
+                uint32_t size_lbas;
+                uint32_t dev;
+            } req;
+            if (!copy_user_bytes(&req, f->rsi, sizeof(req))) {
+                f->rax = -1;
+                break;
+            }
+            req.label[15] = 0;
+            if (op == 5)
+                f->rax = diskman_create(req.dev, req.label,
+                                        req.size_lbas) ? 0 : -1;
+            else if (op == 6)
+                f->rax = diskman_delete(req.dev, req.label) ? 0 : -1;
+            else
+                f->rax = diskman_resize(req.dev, req.label,
+                                        req.size_lbas) ? 0 : -1;
+            break;
+        }
+        f->rax = -1;
+        break;
+    }
     case SYS_OPEN: {
         char path[TFS_PATH_MAX];
         long fd = -1;

@@ -50,11 +50,14 @@ set(KERNEL_SOURCES
     kernel/string.c
     kernel/tests.c
     kernel/power/power.c
+    kernel/power/power_callback.c
     io/io.c
     io/interrupts.c
     io/mouse.c
     fs/ata.c
+    fs/tdf.c
     fs/tfsd.c
+    fs/diskman.c
     drivers/drvman.c
     drivers/devmgr.c
     drivers/pci.c

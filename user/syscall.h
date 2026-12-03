@@ -23,6 +23,12 @@
 #define SYS_CLOCK   10  /* -> rax = monotonic nanoseconds (clock layer)   */
 #define SYS_NET_INFO 11 /* rdi=buf rsi=len -> gw mac/ip + counters, 0/-1  */
 #define SYS_NET_PING 12 /* rdi=timeout_ms -> rax = rtt ms or -1           */
+#define SYS_FS_FORMAT 13 /* destructive: re-create the FS, rax = 0/-1      */
+#define SYS_PARTCTL 14  /* rdi=op rsi=buf -> TDF disk manager, rax=n/-1  */
+                         /*   op 0 list: 12 x tdf_part_t (32B) entries    */
+                         /*   op 1 resize mounted TFS: label[16]+u32 size */
+                         /*   op 2 create data partition: label[16]+u32   */
+                         /*   op 3 delete by label: label[16]             */
 
 /* stdin plumbing (see syscall.c): the kernel terminal hands the
  * keyboard over ("sh" command), keys flow here, SYS_READ(0) serves

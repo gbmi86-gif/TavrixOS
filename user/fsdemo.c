@@ -23,7 +23,7 @@ static long sys3(long n, long a, long b, long c) {
     return r;
 }
 
-void _start(void) {
+__attribute__((section(".text.first"))) void _start(void) {
     static const char path[] = "fsdemo.txt";
     static const char msg[]  = "tavrix userland fs ok\n";   /* 22 bytes */
     static char rbuf[64];

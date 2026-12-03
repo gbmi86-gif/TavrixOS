@@ -59,6 +59,16 @@ void store_init(void) {
     refresh_sysinfo();                   /* regenerated on every boot     */
 }
 
+bool store_format(void) {
+    if (!on_disk)
+        return false;                /* ramfs backend: nothing to format */
+    if (!tfsd_format())
+        return false;
+    seed_static();                   /* fresh store gets the seed files  */
+    refresh_sysinfo();
+    return true;
+}
+
 const char *store_backend(void) {
     return on_disk ? "tfsd (disk)" : "ramfs (volatile)";
 }

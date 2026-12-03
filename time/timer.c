@@ -63,16 +63,23 @@ void timer_irq_handler(void) {
     if (tick_handler)
         tick_handler();              /* scheduler tick on THIS core; may
                                         switch away - table lock NOT held */
-    {   /* heartbeat diagnostic from the master core (independent of main) */
-        static uint32_t diag_beat;
-        diag_beat++;
-        if (diag_beat % 1000 == 0 && diag_beat <= 10000) {  /* boot window only */
-            extern uint32_t sched_ipi_count(uint32_t cpu);
-            kprintf("[diag] t=%llums ncpu=%u irq0/ipi:", (unsigned long long)timer_ms(),
-                    smp_cpu_count());
-            for (uint32_t c = 0; c < 4; c++)
-                kprintf(" c%u=%u/%u", c, timer_irq0_count(c), sched_ipi_count(c));
-            kprintf(" sent=%u\n", apic_ipi_sends());
+    {   /* heartbeat diagnostic from the master core (independent of main).
+         * BUG-063: diag_beat used to be bumped from EVERY core's tick -
+         * the racy counter fired the print at arbitrary seconds and made
+         * the IRQ-context kprintf far likelier to land on a core that was
+         * mid console write (the freeze it exposed is fixed by the
+         * re-entrant console lock in io/io.c). Master core only now. */
+        if (c == 0) {
+            static uint32_t diag_beat;
+            diag_beat++;
+            if (diag_beat % 1000 == 0 && diag_beat <= 10000) {  /* boot window */
+                extern uint32_t sched_ipi_count(uint32_t cpu);
+                kprintf("[diag] t=%llums ncpu=%u irq0/ipi:", (unsigned long long)timer_ms(),
+                        smp_cpu_count());
+                for (uint32_t cc = 0; cc < 4; cc++)
+                    kprintf(" c%u=%u/%u", cc, timer_irq0_count(cc), sched_ipi_count(cc));
+                kprintf(" sent=%u\n", apic_ipi_sends());
+            }
         }
     }
     uint64_t now = __atomic_load_n(&ticks, __ATOMIC_RELAXED);

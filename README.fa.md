@@ -19,7 +19,7 @@ TavrixOS یک هسته‌ی آموزشی-تحقیقی ۶۴بیتی برای x86-
 | **Ring 3 + syscall** — دروازه‌ی int 0x80 با DPL=3، TSS با rsp0 پ-تسک، سگمنت‌های user، لودر آرشیو چند-برنامه‌ای از ایمیج، process حقیقی «hello» | ✅ کار می‌کند | تست ۲۱ + لاگ `[user] hello ... exited with code 0` |
 | **userland فایل‌محور** — SYS_OPEN/READ/CLOSE روی TFSD (journal + CRC) از CPL 3، جدول fd پ-پروسس، برنامه‌ی «fsdemo» که فایل می‌سازد/می‌نویسد/می‌خواند | ✅ کار می‌کند | تست ۲۲ + `fsdemo.txt` روی دیسد بعد از reboot (`ls`) |
 | **شل ring-3** — برنامه‌ی «sh» با stdin خط‌محور (SYS_READ(0))، تحویل کیبورد با فرمان `sh` در ترمینال کرنل، دستورهای echo/write/cat/uptime از CPL 3 | ✅ کار می‌کند | تست ۲۳: تزریق `probe` → خروج 77 (تک‌هسته و ۴هسته) |
-| **fork/waitpid با فضای آدرس اختصاصی** — هر برنامه‌ی ring-3 در PML4 خودش (CR3-switch در scheduler)، SYS_FORK کپی کامل صفحات کاربر، SYS_WAITPID با کد خروج، اثبات ایزولاسیون از CPL 3 با «forkdemo» | ✅ کار می‌کند | تست ۲۴: فرزند exit 42، حافظه‌ی پدر دست‌نخورده، دو root متمایز (تک‌هسته و ۴هسته) |
+| **fork/waitpid با فضای آدرس اختصاصی** — هر برنامه‌ی ring-3 در PML4 خودش (CR3-switch در scheduler)، SYS_FORK کپی کامل صفحات من، SYS_WAITPID با کد خروج، اثبات ایزولاسیون از CPL 3 با «forkdemo» | ✅ کار می‌کند | تست ۲۴: فرزند exit 42، حافظه‌ی پدر دست‌نخورده، دو root متمایز (تک‌هسته و ۴هسته) |
 | **جدول fd پ-پروسس + وراثت در fork** — جدول فایل داخل process_t (۱۶ fd خصوصی)، SYS_FORK جدول را کپی می‌کند (dup)، خروج فرایند همه‌ی fd ها را flush می‌کند؛ «fddemo» اثبات می‌کند fd پدر از بستن فرزند جان سالم به در می‌برد | ✅ کار می‌کند | تست ۲۵: exit 42/0 + بررسی TFSD سمت کرنل (child.txt = FROM-CHILD) |
 | تست‌های خود کرنل (۱۹ مورد در دو فاز) | ✅ 19/19 | `ALL TESTS PASSED` روی سریال |
 
@@ -98,3 +98,18 @@ docs/        همین مستندات + screenshots/
 - **تست‌های خود کرنل** (دو فاز، روی ماشین هدف): فاز ۱ boot-context (string/mem، pmm، vmm، heap، slab، crypto core، ed25519، ack+uuid، pmitc pack، rtc، cpuid، ماوس، ramfs، diskfs، smp) و فاز ۲ threaded (fair-share scheduler، pmitc end-to-end، integrity، process/session/group). خلاصه‌ی grep-پسند: `--- verdict: 19 passed, 0 failed ---` و `ALL TESTS PASSED`.
 - **تست بصری ماوس**: `python3 scripts/mouse_visual_test.py` (بوت + تزریق QMP + اسکرین‌داپ + دیف پیکسلی).
 - **چک لِی‌اوت دیسک**: `python3 scripts/verify_layout.py` بعد از هر بیلد.
+
+## موس USB کار می‌کند؟ (بله)
+
+درایور TavrixOS با «موس PS/2 emulated» حرف می‌زند، نه با سخت‌افزار واقعی:
+QEMU حرکت ماوس سمت میزبان (USB، بلوتوث، تاچ‌پد — فرقی نمی‌کند) را از
+SDL/GTK/VNC می‌گیرد و برای مهمان به‌صورت پکت‌های PS/2 روی کانال AUX همان
+i8042 (IRQ12) دوباره تولید می‌کند. به همین دلیل درایور PS/2 ما با هر ماوسی
+که میزبان داشته باشد کار می‌کند — و برای همه‌ی سیستم‌عامل‌های مهمان در QEMU
+این لایه پیش‌فرض است. نرخ نمونه‌برداری هم از 0.12.2 به 200Hz ست می‌شود.
+
+تنها حالتی که به درایور جدید نیاز دارد: پاس‌دادن کنترلر USB واقعی به مهمان
+(`-device qemu-xhci -device usb-tablet` و ...) که آن‌وقت استک USB HID لازم
+است (uhci stub موجود است، HID نه) — در نقشه‌ی راه، ولی تا آن موقع PS/2
+emulated پاسخگو و دقیق است. ضمناً usb-tablet پوینتر مطلق می‌دهد؛ ماوس PS/2
+نسبی — مدل فعلی درایور روی دلتاها بنا شده.

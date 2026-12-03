@@ -99,6 +99,24 @@ static tcb_t *rq_pop_head(void) {
     return t;
 }
 
+static bool sched_is_idle(const tcb_t *t) {
+    for (uint32_t c = 0; c < SCHED_CPU_MAX; c++)
+        if (t == idle_tcb[c])
+            return true;
+    return false;
+}
+
+/* first runnable non-idle task (rq_lock held): parked idles must not
+ * drive the vruntime clamp or the preemption decision - their vruntime
+ * grows unboundedly while they sit, and a new task clamped up to it
+ * would never preempt an idle-current core (BUG-065 follow-up) */
+static tcb_t *rq_first_real(void) {
+    for (tcb_t *t = rq_head; t; t = t->rq_next)
+        if (!sched_is_idle(t))
+            return t;
+    return 0;
+}
+
 void sched_init(void) {
     g_kernel_pml4 = page_current_pml4();   /* boot/kernel space */
     rq_head = 0;
@@ -109,6 +127,9 @@ void sched_init(void) {
         idle_tcb[c] = thread_create("idle", idle_body, 0, 5);
         if (!idle_tcb[c])
             kernel_panic("sched_init: no idle thread");
+        /* BUG-065: an idle task never migrates - its core must always
+           be able to park in it, at exit time in particular */
+        idle_tcb[c]->cpu_pin = (int8_t)c;
         rq_insert(idle_tcb[c]);
     }
 }
@@ -127,9 +148,11 @@ void sched_add(tcb_t *t) {
         spin_unlock_irqrestore(&rq_lock, fl);
         return;                    /* SWITCHING/READY/RUNNING/DEAD: not insertable */
     }
-    /* fresh tasks must not monopolize: seed at the served frontier */
-    if (rq_head && t->vruntime < rq_head->vruntime)
-        t->vruntime = rq_head->vruntime;
+    /* fresh tasks must not monopolize: seed at the served frontier -
+       measured over REAL tasks, never over parked idles (BUG-065) */
+    tcb_t *frontier = rq_first_real();
+    if (frontier && t->vruntime < frontier->vruntime)
+        t->vruntime = frontier->vruntime;
     rq_insert(t);
     /* wake another core: its idle task only yields the CPU on its next
        tick otherwise; the IPI makes the pickup immediate */
@@ -276,9 +299,15 @@ void sched_tick(void) {
             sched_wake(t);
 
     uint64_t fl = spin_lock_irqsave(&rq_lock);
-    tcb_t *head = rq_head;
+    tcb_t *real = rq_first_real();
     spin_unlock_irqrestore(&rq_lock, fl);
-    if (head && head->vruntime < cur->vruntime) {
+    /* BUG-065 follow-up: an idle-current core preempts whenever ANY
+       real task is ready (its own vruntime is meaningless); a working
+       core still preempts on the weighted vruntime comparison, measured
+       against real tasks only */
+    bool preempt_now = cur == idle_tcb[myc] ? real != 0
+                       : real && real->vruntime < cur->vruntime;
+    if (preempt_now) {
         __atomic_fetch_add(&preempts, 1, __ATOMIC_RELAXED);
         schedule();
     }
@@ -366,10 +395,17 @@ static void schedule_dead(void) {
     uint64_t fl = spin_lock_irqsave(&rq_lock);   /* cli is the point; the
                                                     incoming releases */
     (void)fl;
-    tcb_t *next = rq_pick_for(cpu);
-    if (!next)
-        kernel_panic("scheduler: no runnable task at exit");
     tcb_t *prev = g_current[cpu];
+    tcb_t *next = rq_pick_for(cpu);
+    if (!next) {
+        /* BUG-065: the queue can be momentarily empty at exit - all
+           other tasks pinned, asleep, or running elsewhere. Park this
+           core in its own idle task (pinned, so it is always ours to
+           take) instead of panicking. */
+        next = idle_tcb[cpu];
+        if (!next || next == prev)
+            kernel_panic("scheduler: no runnable task at exit");
+    }
     g_current[cpu] = next;
     g_last_out[cpu] = 0;            /* dead task: nothing to adopt */
     next->state = THREAD_RUNNING;

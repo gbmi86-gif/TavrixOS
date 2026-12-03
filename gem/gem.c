@@ -36,6 +36,8 @@ static uint32_t col_bar_bg, col_bar_fg;
 static uint32_t col_win_bg, col_win_border, col_title_a, col_title_b;
 static uint32_t col_text, col_dim, col_task_bg, col_btn_bg, col_btn_border;
 static uint32_t col_accent, col_cursor, col_cursor_line;
+static uint32_t col_menu_power;            /* tint for the destructive rows */
+static uint32_t col_menu_hover;            /* hovered row strip             */
 
 /* three wallpaper themes: navy/teal, purple night, forest */
 static uint32_t th_wall_a[3], th_wall_b[3];
@@ -53,6 +55,30 @@ static bool gem_mouse_listener_set;
 /* ---- taskbar button geometry (draw + hit-test share these) ---- */
 #define BTN_H 24
 #define BTN_Y()  (video_height() - 36 + 6)
+
+/* ---- start menu (popup panel above the taskbar, gem thread only) ----
+ * The power items route into kernel/power (power_reboot / shutdown):
+ * the shutdown callbacks run, the FACP/CF9/8042 chains fire and the
+ * calls never return - same paths the shell commands use, now one
+ * click away. No halt item: mainstream systems never offer halt on
+ * their power menus, so the shell command stays the only way to reach
+ * it. Menu state lives here; open/close are INCREMENTAL (rect snapshot
+ * restore) - a full repaint per click froze the pointer long enough
+ * under TCG that it visibly jumped, which is what the wallpaper cache
+ * and this popup path fix. */
+#define MENU_X      8
+#define MENU_W      208
+#define MENU_ROW_H  26
+#define MENU_TOP_PAD 8
+enum { MI_SHELL, MI_TESTS, MI_ABOUT, MI_THEME, MI_SEP,
+       MI_REBOOT, MI_SHUTDOWN, MI_COUNT };
+static const char *menu_labels[MI_COUNT] = {
+    "Gem shell", "Self tests", "About TavrixOS", "Wallpaper theme", "",
+    "Restart", "Shut down",
+};
+static bool menu_open;
+#define MENU_H   (MENU_TOP_PAD + MI_COUNT * MENU_ROW_H + 26)
+#define MENU_Y() (video_height() - 36 - MENU_H)
 
 /* ---- windows ----
  * z-order follows the gui prototype's window-manager pattern: every
@@ -113,6 +139,123 @@ static void win_toggle(int i) {
     if (g->open)
         g->z = ++z_top;
     gem_desktop_repaint();
+}
+
+/* ---- start menu internals ---- */
+static bool start_btn_hit(uint32_t cx, uint32_t cy) {
+    return cx >= 8 && cx < 104 && cy >= BTN_Y() && cy < BTN_Y() + BTN_H;
+}
+
+/* row under a point while the menu is open (-1 = none/outside). The
+ * unsigned arithmetic deliberately catches negative offsets: a point
+ * above the padded top wraps to a huge row and reports -1. */
+static int menu_item_at(uint32_t cx, uint32_t cy) {
+    if (!menu_open)
+        return -1;
+    if (cx < MENU_X || cx >= MENU_X + MENU_W)
+        return -1;
+    if (cy < MENU_Y() || cy >= video_height() - 36)
+        return -1;
+    uint32_t row = (cy - MENU_Y() - MENU_TOP_PAD) / MENU_ROW_H;
+    if (row >= MI_COUNT || row == MI_SEP)
+        return -1;
+    return (int)row;
+}
+
+static void menu_action(int item) {
+    switch (item) {
+    case MI_SHELL:    win_toggle(WIN_SHELL); break;
+    case MI_TESTS:    win_toggle(WIN_TESTS); break;
+    case MI_ABOUT:    win_toggle(WIN_ABOUT); break;
+    case MI_THEME:    theme = (theme + 1) % 3;
+                      kprintf("[gem] theme -> %d\n", theme);
+                      gem_desktop_repaint();
+                      break;
+    case MI_REBOOT:   kprintf("[gem] menu: restart requested\n");
+                      power_reboot();      /* never returns             */
+                      break;
+    case MI_SHUTDOWN: kprintf("[gem] menu: shutdown requested\n");
+                      power_shutdown();    /* never returns             */
+                      break;
+    }
+}
+
+/* hovered row (the start menu prototype's selected_index pattern):
+ * -1 while closed or off-panel, refreshed from the live pointer */
+static int menu_hover_row;
+
+/* incremental open/close. OPEN captures the panel rect and draws the
+ * popup on top; CLOSE memcpies the capture back. ~180 KB of row-copies
+ * instead of a full wallpaper+glyph repaint - the pointer never
+ * freezes, which is exactly what made the old full-repaint path feel
+ * jumpy. Safe because nothing else writes this rect while the menu is
+ * open: the press router swallows every click, drags cannot start, and
+ * the per-second clock redraw stays inside the taskbar strip. */
+static uint32_t *menu_snap;
+static bool      menu_snap_valid;      /* false after any full repaint:
+                                        * the capture then shows the OLD
+                                        * wallpaper, so closing falls back
+                                        * to a repaint instead of baking
+                                        * a stale patch into the screen  */
+static void cursor_erase(void);        /* defined with the sprite below  */
+static void cursor_paint(void);
+static void draw_menu(void);
+
+static void menu_open_draw(void) {
+    uint32_t y = MENU_Y();
+    uint32_t pw = video_pitch() / 4;
+    if (!menu_snap) {                      /* no heap: slow but correct  */
+        gem_desktop_repaint();
+        return;
+    }
+    cursor_erase();
+    for (uint32_t r = 0; r < MENU_H && y + r < video_height(); r++)
+        memcpy(menu_snap + r * MENU_W,
+               video_fb() + (y + r) * pw + MENU_X, MENU_W * 4);
+    menu_snap_valid = true;
+    menu_hover_row = -1;
+    draw_menu();
+    cursor_paint();
+}
+
+static void menu_close_draw(void) {
+    uint32_t y = MENU_Y();
+    uint32_t pw = video_pitch() / 4;
+    if (!menu_snap || !menu_snap_valid) {
+        gem_desktop_repaint();
+        return;
+    }
+    cursor_erase();
+    for (uint32_t r = 0; r < MENU_H && y + r < video_height(); r++)
+        memcpy(video_fb() + (y + r) * pw + MENU_X,
+               menu_snap + r * MENU_W, MENU_W * 4);
+    menu_snap_valid = false;
+    menu_hover_row = -1;
+    cursor_paint();
+}
+
+/* popup redraw for pointer movement while the menu is open - lives
+ * below the sprite code because it reads the live pointer position */
+
+static void draw_menu(void) {
+    if (!menu_open)
+        return;
+    uint32_t x = MENU_X, y = MENU_Y();
+    gfx_rect(x, y, MENU_W, MENU_H, col_win_bg);
+    gfx_frame(x, y, MENU_W, MENU_H, col_win_bg, col_win_border);
+    for (int i = 0; i < MI_COUNT; i++) {
+        uint32_t iy = y + MENU_TOP_PAD + i * MENU_ROW_H;
+        if (i == MI_SEP) {
+            gfx_rect(x + 10, iy + MENU_ROW_H / 2, MENU_W - 20, 1,
+                     col_win_border);
+            continue;
+        }
+        if (i == menu_hover_row)
+            gfx_rect(x + 2, iy, MENU_W - 4, MENU_ROW_H, col_menu_hover);
+        gfx_text(x + 14, iy + 5, menu_labels[i],
+                 i >= MI_REBOOT ? col_menu_power : col_text);
+    }
+    gfx_text(x + 14, y + MENU_H - 22, "click outside closes", col_dim);
 }
 
 /* ---- window dragging (title-bar grab) ----
@@ -289,6 +432,20 @@ static void cursor_paint(void) {
     cur_dx = px;
     cur_dy = py;
     cur_drawn = true;
+}
+
+/* hovered start-menu row follows the live pointer (the prototype's
+ * selected_index pattern); a row change repaints just the panel */
+static void menu_hover_update(void) {
+    if (!menu_open)
+        return;
+    int row = menu_item_at(cur_x, cur_y);
+    if (row == menu_hover_row)
+        return;
+    menu_hover_row = row;
+    cursor_erase();
+    draw_menu();                           /* opaque panel: plain redraw */
+    cursor_paint();
 }
 
 /* ---- drawing helpers ---- */
@@ -484,20 +641,32 @@ static void draw_about(void) {
     const cpu_info_t *ci = cpu_info();
     ksprintf(line, sizeof(line), "%s family %u model %u",
              ci->vendor, ci->family, ci->model);
+    char brand[33];
+    memcpy(brand, ci->brand, 32);
+    brand[32] = 0;
     kv_line(lx, ly,      "os",      "TavrixOS " TAVRIX_VERSION " - Gem v2");
     kv_line(lx, ly + 28, "cpu",     line);
-    kv_line(lx, ly + 56, "cores",   "fair-share SMP, APs online");
-    kv_line(lx, ly + 84, "console", "serial COM1 115200");
-    gfx_text(lx, ly + 128, "click taskbar buttons; ESC -> text UI.",
+    kv_line(lx, ly + 56, "brand",   brand);
+    kv_line(lx, ly + 84, "cores",   "fair-share SMP, APs online");
+    kv_line(lx, ly + 112, "console", "serial COM1 115200");
+    gfx_text(lx, ly + 148, "start menu: restart, shut down.",
+             col_dim);
+    gfx_text(lx, ly + 168, "click taskbar buttons; ESC -> text UI.",
              col_dim);
 }
 
 /* ---- full desktop ---- */
-static void gem_desktop_repaint(void) {
-    uint32_t W = video_width(), H = video_height();
 
-    cursor_erase();                        /* one paint at the end only */
-    /* wallpaper: vertical gradient + dot grid */
+/* wallpaper cache: the gradient+grid is rendered once per theme and
+ * memcpy'd on every repaint. Recomputing 786k pixels with per-row
+ * divisions made each full repaint slow enough under TCG that the
+ * pointer froze and visibly jumped on every menu/window interaction -
+ * the cache keeps repaints in memcpy territory instead. NULL if the
+ * heap refused the block, in which case the old loop stays. */
+static uint32_t *wall_cache;
+static uint32_t  wall_cache_theme = 0xFFFFFFFFu;
+
+static void wall_render(uint32_t W, uint32_t H) {
     uint32_t wa = th_wall_a[theme], wb = th_wall_b[theme];
     for (uint32_t y = 0; y < H; y++) {
         uint32_t t = y * 255 / (H - 1);
@@ -508,12 +677,47 @@ static void gem_desktop_repaint(void) {
         uint32_t b = (wa & 0x0000FFu) * (255 - t) / 255 +
                      (wb & 0x0000FFu) * t / 255;
         uint32_t c = gfx_rgb((uint8_t)r, (uint8_t)g, (uint8_t)b);
-        uint32_t *row = video_fb() + y * (video_pitch() / 4);
+        uint32_t *row = wall_cache + y * W;
         for (uint32_t x = 0; x < W; x++)
             row[x] = c;
         for (uint32_t x = (y % 32) ? 16 : 0; x < W; x += 32)
             row[x] = gfx_rgb((uint8_t)(r + 10), (uint8_t)(g + 10),
                              (uint8_t)(b + 12));
+    }
+}
+
+static void gem_desktop_repaint(void) {
+    uint32_t W = video_width(), H = video_height();
+
+    cursor_erase();                        /* one paint at the end only */
+    menu_snap_valid = false;               /* any capture is stale now  */
+    /* wallpaper: vertical gradient + dot grid (cached per theme) */
+    if (wall_cache && wall_cache_theme != (uint32_t)theme) {
+        wall_cache_theme = theme;
+        wall_render(W, H);
+    }
+    if (wall_cache) {
+        for (uint32_t y = 0; y < H; y++)
+            memcpy(video_fb() + y * (video_pitch() / 4),
+                   wall_cache + y * W, W * 4);
+    } else {
+        uint32_t wa = th_wall_a[theme], wb = th_wall_b[theme];
+        for (uint32_t y = 0; y < H; y++) {
+            uint32_t t = y * 255 / (H - 1);
+            uint32_t r = ((wa & 0xFF0000u) >> 16) * (255 - t) / 255 +
+                         ((wb & 0xFF0000u) >> 16) * t / 255;
+            uint32_t g = ((wa & 0x00FF00u) >> 8) * (255 - t) / 255 +
+                         ((wb & 0x00FF00u) >> 8) * t / 255;
+            uint32_t b = (wa & 0x0000FFu) * (255 - t) / 255 +
+                         (wb & 0x0000FFu) * t / 255;
+            uint32_t c = gfx_rgb((uint8_t)r, (uint8_t)g, (uint8_t)b);
+            uint32_t *row = video_fb() + y * (video_pitch() / 4);
+            for (uint32_t x = 0; x < W; x++)
+                row[x] = c;
+            for (uint32_t x = (y % 32) ? 16 : 0; x < W; x += 32)
+                row[x] = gfx_rgb((uint8_t)(r + 10), (uint8_t)(g + 10),
+                                 (uint8_t)(b + 12));
+        }
     }
 
     /* top bar */
@@ -561,7 +765,8 @@ static void gem_desktop_repaint(void) {
              "Drag windows by their title bar; buttons + shortcuts too:",
              col_dim);
     gfx_text(lx, ly + 244,
-             "s shell, t tests, a about, g theme. Type help in the shell!",
+             "s shell, t tests, a about, g theme, m start menu (restart/"
+             "shut down).",
              col_dim);
 
     /* notes window */
@@ -571,14 +776,14 @@ static void gem_desktop_repaint(void) {
              col_text);
     gfx_text(nx + 16, ny + 62, "Windows drag + raise (z-order).",
              col_text);
-    gfx_text(nx + 16, ny + 84, "shell: reboot shutdown halt live now.",
+    gfx_text(nx + 16, ny + 84, "start menu: restart / shut down.",
              col_dim);
 
     /* taskbar */
     uint32_t ty = H - 36;
     gfx_rect(0, ty, W, 36, col_task_bg);
     gfx_rect(0, ty, W, 1, col_accent);
-    bar_button(8,   BTN_Y(), 96, BTN_H, "\x10 Gem");
+    bar_button(8,   BTN_Y(), 96, BTN_H, "\x10 Start");
     bar_button(120, BTN_Y(), 88, BTN_H, "Shell");
     bar_button(216, BTN_Y(), 88, BTN_H, "Tests");
     bar_button(312, BTN_Y(), 88, BTN_H, "About");
@@ -611,6 +816,7 @@ static void gem_desktop_repaint(void) {
         }
     }
 
+    draw_menu();                           /* popup: on top of windows  */
     cursor_paint();
 }
 
@@ -619,10 +825,14 @@ static void gem_click(uint32_t cx, uint32_t cy) {
     uint32_t H = video_height();
     bool acted = false;
     if (cy >= H - 36) {                    /* the taskbar strip         */
-        if (cx >= 8 && cx < 104) {         /* diamond: next theme       */
-            theme = (theme + 1) % 3;
-            acted = true;
-            kprintf("[gem] theme -> %d\n", theme);
+        if (cx >= 8 && cx < 104) {         /* Start: toggle the menu    */
+            menu_open = !menu_open;
+            if (menu_open)
+                menu_open_draw();          /* incremental, no full paint */
+            else
+                menu_close_draw();
+            kprintf("[gem] start menu -> %s\n",
+                    menu_open ? "open" : "closed");
         } else if (cx >= 120 && cx < 208) {
             win_toggle(WIN_SHELL);
             acted = true;
@@ -651,6 +861,29 @@ static void gem_click(uint32_t cx, uint32_t cy) {
  * the raise, and anything else goes to the click router. Returns true
  * when a drag started. */
 static bool gem_press(uint32_t cx, uint32_t cy) {
+    /* the open menu swallows everything: an item row acts (the power
+     * rows never return), a click on Start toggles it shut, any other
+     * point just closes it - no window raise or drag can start through
+     * a live menu */
+    if (menu_open) {
+        if (start_btn_hit(cx, cy)) {
+            menu_open = false;
+            menu_close_draw();             /* incremental restore       */
+            return false;
+        }
+        int item = menu_item_at(cx, cy);
+        menu_open = false;
+        if (item >= 0)
+            menu_action(item);             /* may repaint or never return */
+        else
+            menu_close_draw();
+        return false;
+    }
+    if (start_btn_hit(cx, cy)) {           /* the Start button itself   */
+        menu_open = true;
+        menu_open_draw();
+        return false;
+    }
     int hit = win_topmost_at(cx, cy);
     if (hit >= 0) {
         gwin_t *g = &wins[hit];
@@ -764,13 +997,29 @@ static void gem_thread(void *arg) {
                     win_toggle(WIN_TESTS);
                 else if (c == 'a')
                     win_toggle(WIN_ABOUT);
-                else if (c == 'g')
+                else if (c == 'g') {
                     theme = (theme + 1) % 3;
+                    kprintf("[gem] theme -> %d\n", theme);
+                    gem_desktop_repaint(); /* old code skipped the paint */
+                } else if (c == 'm') {
+                    menu_open = !menu_open;
+                    kprintf("[gem] start menu -> %s\n",
+                            menu_open ? "open" : "closed");
+                    if (menu_open)
+                        menu_open_draw();  /* incremental, like clicks  */
+                    else
+                        menu_close_draw();
+                }
                 else
                     shortcut = false;
                 if (shortcut) {
                     kprintf("[gem] key shortcut '%c'\n", c);
-                    continue;              /* win_toggle repainted      */
+                    if (menu_open) {       /* menu survives the repaint */
+                        cursor_erase();
+                        draw_menu();
+                        cursor_paint();
+                    }
+                    continue;
                 }
             }
             if (c == '\n' || c == '\r') {
@@ -785,6 +1034,11 @@ static void gem_thread(void *arg) {
             }
             if (wins[WIN_SHELL].open)
                 draw_shell();
+            if (menu_open) {               /* popup wins over windows   */
+                cursor_erase();
+                draw_menu();
+                cursor_paint();
+            }
         }
 
         /* clicks: a title-bar grab starts a drag, the rest routes */
@@ -812,6 +1066,7 @@ static void gem_thread(void *arg) {
                 gem_drag_step();           /* moves + repaints + paints */
             else
                 cursor_paint();
+            menu_hover_update();           /* hovered row follows the tip */
             cur_moved = false;
         }
 
@@ -878,6 +1133,14 @@ void gem_stop(void) {
     if (snap_screen) {
         kfree(snap_screen);
         snap_screen = 0;
+    }
+    if (wall_cache) {
+        kfree(wall_cache);
+        wall_cache = 0;
+    }
+    if (menu_snap) {
+        kfree(menu_snap);
+        menu_snap = 0;
     }
     gem_ready = false;                     /* the gem thread exits      */
     cursor_erase();
@@ -1019,9 +1282,52 @@ static bool cursor_move_selftest(void) {
 static bool gem_drag_selftest(void) {
     uint32_t H = video_height();
     int t0 = theme;
-    gem_press(56, H - 36 + 12);        /* taskbar diamond -> theme 1  */
+    /* start menu regression: open through the taskbar Start button,
+     * hit-test every row (separator + outside report -1), hover a row
+     * with a synthetic pointer, close by clicking outside, then route
+     * the Theme item for real. The power rows (Restart / Shut down)
+     * are never clicked here - they would actually reset the machine. */
+    gem_press(56, H - 36 + 12);        /* Start button -> menu opens  */
+    if (!menu_open) {
+        kprintf("[gem] FAIL drag: Start button did not open the menu\n");
+        return false;
+    }
+    bool ht = menu_item_at(50, MENU_Y() + MENU_TOP_PAD + MI_SHELL * MENU_ROW_H + 6)
+                  == MI_SHELL &&
+              menu_item_at(50, MENU_Y() + MENU_TOP_PAD + MI_REBOOT * MENU_ROW_H + 6)
+                  == MI_REBOOT &&
+              menu_item_at(50, MENU_Y() + MENU_TOP_PAD + MI_SEP * MENU_ROW_H + 6)
+                  == -1 &&
+              menu_item_at(600, 300) == -1;
+    if (!ht) {
+        kprintf("[gem] FAIL drag: menu hit-test wrong\n");
+        menu_open = false;
+        gem_desktop_repaint();
+        return false;
+    }
+    cur_x = 50;                        /* hover the theme row         */
+    cur_y = MENU_Y() + MENU_TOP_PAD + MI_THEME * MENU_ROW_H + 6;
+    menu_hover_update();
+    ht = menu_hover_row == MI_THEME;
+    cur_x = 600;                       /* off-panel: hover clears     */
+    cur_y = 300;
+    menu_hover_update();
+    ht = ht && menu_hover_row == -1;
+    if (!ht) {
+        kprintf("[gem] FAIL drag: menu hover tracking wrong\n");
+        menu_open = false;
+        gem_desktop_repaint();
+        return false;
+    }
+    gem_press(600, 300);               /* outside click closes it     */
+    if (menu_open) {
+        kprintf("[gem] FAIL drag: outside click did not close the menu\n");
+        return false;
+    }
+    gem_press(56, H - 36 + 12);        /* open again                  */
+    gem_press(50, MENU_Y() + MENU_TOP_PAD + MI_THEME * MENU_ROW_H + 6);
     if (theme == t0) {
-        kprintf("[gem] FAIL drag: taskbar click did not route\n");
+        kprintf("[gem] FAIL drag: menu item did not route\n");
         return false;
     }
     theme = t0;                        /* restore the wallpaper       */
@@ -1074,7 +1380,7 @@ static bool gem_drag_selftest(void) {
         return false;
     }
     kprintf("[gem] drag selftest ok (window moved +120,+80, z raised, "
-            "clicks routed)\n");
+            "start menu open/item/close routed)\n");
     return true;
 }
 
@@ -1093,6 +1399,8 @@ bool gem_start(void) {
     col_accent      = gfx_rgb(70, 160, 255);
     col_cursor      = gfx_rgb(255, 255, 255);
     col_cursor_line = gfx_rgb(10, 10, 10);
+    col_menu_power  = gfx_rgb(235, 150, 150);   /* Restart / Shut down   */
+    col_menu_hover  = gfx_rgb(38, 66, 140);     /* hovered row strip     */
     th_wall_a[0] = gfx_rgb(10, 16, 44);  th_wall_b[0] = gfx_rgb(6, 58, 72);
     th_wall_a[1] = gfx_rgb(24, 10, 44);  th_wall_b[1] = gfx_rgb(62, 16, 76);
     th_wall_a[2] = gfx_rgb(6, 32, 20);   th_wall_b[2] = gfx_rgb(10, 62, 40);
@@ -1104,6 +1412,15 @@ bool gem_start(void) {
         return false;
     }
     console_vga_suppress(true);            /* logs -> serial only now   */
+    wall_cache = kmalloc((size_t)video_width() * video_height() * 4);
+    if (wall_cache)
+        wall_cache_theme = 0xFFFFFFFFu;    /* force the first render    */
+    else
+        kprintf("[gem] wallpaper cache unavailable - repaint recomputes\n");
+    menu_snap = kmalloc((size_t)MENU_W * MENU_H * 4);
+    if (!menu_snap)
+        kprintf("[gem] menu snapshot unavailable - menu falls back to "
+                "full repaints\n");
     sh_head = sh_count = sh_len = 0;
     sh_push("Gem shell v2 - type help");
     gem_desktop_repaint();

@@ -4,6 +4,8 @@
  */
 #include "io/io.h"
 #include "io/interrupts.h"
+#include "../cpu/spinlock.h"
+#include "smp/smp.h"
 
 /* ---------------- serial ---------------- */
 #define COM1 0x3F8
@@ -18,11 +20,41 @@ void serial_init(void) {
     outb(COM1 + 4, 0x0B);   /* RTS/DSR                       */
 }
 
+/* BUG-063b: the THR wait used to spin FOREVER. If the host side stops
+ * draining the chardev (terminal selection/copy pause, a full log pipe
+ * under -serial stdio/pipe), QEMU flow-controls the UART and LSR.THRE
+ * never sets again: the poll loop spun with IF=0 while holding the
+ * console lock, the tick never got its EOI, the AP (whose only ticks
+ * arrive via the BSP's IPI broadcast) went silent too, and the whole
+ * machine froze mid-line - seen live with pingdemo wedged right after
+ * printing "52:55:" of the gateway MAC. Budget the wait against the
+ * tick counter (50ms) and DROP the byte on timeout; a stalled terminal
+ * may lose output, the kernel must never die for it. */
+static uint32_t serial_drops;
+
+static bool serial_thr_empty_wait(void) {
+    extern uint64_t timer_ticks(void);
+    uint32_t spins = 0;
+    uint64_t dl = timer_ticks() + 50;    /* TIMER_FREQ_HZ is 1000 */
+    while (!(inb(COM1 + 5) & 0x20)) {
+        /* two stop conditions: the tick deadline once the timer runs,
+           and an absolute iteration cap for the pre-timer boot window
+           (ticks stay 0 until time/timer.c programs the PIT) */
+        if (++spins > 1000000u || timer_ticks() >= dl)
+            return false;
+    }
+    return true;
+}
+
 void serial_putc(char c) {
-    while (!(inb(COM1 + 5) & 0x20))
-        ;                   /* wait for transmit holding empty */
+    if (!serial_thr_empty_wait()) {
+        serial_drops++;
+        return;                  /* host is not listening: drop, stay alive */
+    }
     outb(COM1, (uint8_t)c);
 }
+
+uint32_t serial_drop_count(void) { return serial_drops; }
 
 void serial_write(const char *s, size_t len) {
     for (size_t i = 0; i < len; i++)
@@ -181,7 +213,52 @@ void console_putc(char c) {
         vga_putc(c);
 }
 
-void console_write(const char *s, size_t len) {
+/* BUG-062: one console lock shared by kprintf and ring-3 SYS_WRITE -
+ * without it, user output and kernel kprintf interleaved BYTE BY BYTE
+ * on serial whenever a userland print raced a kernel one */
+static spinlock_t con_lock = SPINLOCK_INIT;
+
+/* BUG-063: kprintf also runs from IRQ context (the tick heartbeat in
+ * timer_irq_handler). When the tick fired on a core whose interrupted
+ * thread was INSIDE console_write/kprintf, the ISR spun forever on a
+ * lock its own interrupted context still held: the byte loop never
+ * resumed, the EOI never happened, and once the second core hit the
+ * same lock the whole machine froze - seen live at t~7s with pingdemo
+ * wedged mid-MAC ("52:" then "55:" out, "0a" never printed) and the
+ * fddemo fork silently stopped. Track the owning CPU: same-CPU
+ * re-entry (IRQ inside a held write) bypasses the lock and writes
+ * raw - the holder is paused until the IRQ returns, so bytes stay
+ * sequential on that core; cross-CPU callers still spin, and the
+ * holder always progresses. CONSOLE_REENTRANT can never collide with
+ * a real pushf result: the upper 32 RFLAGS bits read as zero. */
+#define CONSOLE_REENTRANT ((uint64_t)-1)
+static volatile uint32_t con_owner = (uint32_t)-1;
+
+uint64_t console_lock_take(void) {
+    if (con_owner == smp_cpu_index())
+        return CONSOLE_REENTRANT;    /* our own core re-entered mid-write */
+    uint64_t fl = spin_lock_irqsave(&con_lock);
+    con_owner = smp_cpu_index();
+    return fl;
+}
+
+void console_lock_give(uint64_t fl) {
+    if (fl == CONSOLE_REENTRANT)
+        return;
+    con_owner = (uint32_t)-1;
+    spin_unlock_irqrestore(&con_lock, fl);
+}
+
+/* no-lock writer: for callers that already hold the console lock
+ * (kprintf's kvprintf path does - the locked console_write would
+ * self-deadlock there) */
+void console_write_raw(const char *s, size_t len) {
     for (size_t i = 0; i < len; i++)
         console_putc(s[i]);
+}
+
+void console_write(const char *s, size_t len) {
+    uint64_t fl = console_lock_take();
+    console_write_raw(s, len);
+    console_lock_give(fl);
 }

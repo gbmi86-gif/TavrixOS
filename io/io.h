@@ -37,6 +37,8 @@ static inline void io_wait(void) { outb(0x80, 0); }
 void serial_init(void);
 void serial_putc(char c);
 void serial_write(const char *s, size_t len);
+uint32_t serial_drop_count(void);   /* BUG-063b: bytes dropped when the
+                                       host stops draining the UART   */
 int  serial_read_ready(void);
 char serial_read(void);
 
@@ -64,5 +66,10 @@ size_t kbd_buffer_count(void);
 void console_init(void);
 void console_putc(char c);
 void console_write(const char *s, size_t len);
+void console_write_raw(const char *s, size_t len);
+/* BUG-062: the console line lock - kprintf holds it across one format,
+ * SYS_WRITE's console path holds it across one user buffer */
+uint64_t console_lock_take(void);
+void     console_lock_give(uint64_t fl);
 
 #endif /* TAVRIX_IO_IO_H */

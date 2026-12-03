@@ -13,6 +13,11 @@ global cpu_inv_page
 global cpu_read_cr3
 global cpu_write_cr3
 global cpu_read_cr2
+global cpu_read_cr0
+global cpu_write_cr0
+global cpu_read_cr4
+global cpu_write_cr4
+global cpu_xsetbv
 
 ; cpu_halt: CLI + HALT loop (never returns)
 cpu_halt:
@@ -85,4 +90,34 @@ cpu_write_cr3:
 ; cpu_read_cr2 -> rax (faulting address of a page fault)
 cpu_read_cr2:
     mov rax, cr2
+    ret
+
+; cpu_read_cr0 -> rax
+cpu_read_cr0:
+    mov rax, cr0
+    ret
+
+; cpu_write_cr0(rdi = value)
+cpu_write_cr0:
+    mov cr0, rdi
+    ret
+
+; cpu_read_cr4 -> rax
+cpu_read_cr4:
+    mov rax, cr4
+    ret
+
+; cpu_write_cr4(rdi = value)
+cpu_write_cr4:
+    mov cr4, rdi
+    ret
+
+; cpu_xsetbv(rdi = xcr index, rsi = 64-bit value)
+; requires CR4.OSXSAVE, set by the caller after the feature check
+cpu_xsetbv:
+    mov eax, esi
+    shr rsi, 32
+    mov edx, esi
+    mov ecx, edi
+    xsetbv
     ret

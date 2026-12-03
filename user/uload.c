@@ -13,6 +13,7 @@
  */
 #include "uload.h"
 #include "../fs/ata.h"
+#include "../fs/tdf.h"
 #include "../memory/pmm.h"
 #include "../memory/vmm.h"
 #include "../memory/page.h"
@@ -22,8 +23,11 @@
 #include "../kernel/string.h"
 #include "../video/video.h"
 
-#define USER_IMG_LBA     0x18000ull      /* byte 48 MiB                    */
-#define ULOAD_SECTORS    32              /* 16 KiB archive cap             */
+#define USER_IMG_LBA     0x18000ull      /* legacy fallback: byte 48 MiB   */
+#define ULOAD_SECTORS    64              /* 32 KiB archive cap - the
+                                              shell grew past 15 sectors
+                                              with the disk-management
+                                              commands (0.20.4)          */
 #define ULOAD_MAGIC      0x41525654u     /* "TVRA" little-endian           */
 #define ULOAD_VERSION    2
 #define ULOAD_MAX_PROGS  8
@@ -43,11 +47,19 @@ typedef struct __attribute__((packed)) {
     uint32_t size;
     uint64_t entry;
     uint32_t off_sectors;                 /* from archive start */
-    uint32_t reserved;
+    uint32_t memsz;                       /* memory image incl. bss
+                                             (v2.1: was reserved-0)     */
 } uload_ent_t;                            /* 36 bytes, sector 1 */
 
 static uint8_t img[ULOAD_SECTORS * 512];
 static bool img_loaded;
+
+/* v2: the archive location comes from the TDF partition table when the
+ * disk carries one; the 48 MiB constant is only the legacy fallback */
+static uint64_t user_img_lba(void) {
+    const tdf_part_t *p = tdf_find(TDF_P_USERARC);
+    return p ? p->start_lba : USER_IMG_LBA;
+}
 
 bool uload_available(void) {
     /* the archive is immutable once on disk: read it once and keep it
@@ -55,7 +67,8 @@ bool uload_available(void) {
        tfsd journal flushes under SMP) */
     if (img_loaded)
         return true;
-    if (!ata_active() || !ata_read_sectors(USER_IMG_LBA, ULOAD_SECTORS, img))
+    if (!ata_active() ||
+        !ata_read_sectors(user_img_lba(), ULOAD_SECTORS, img))
         return false;
     uload_hdr_t *h = (uload_hdr_t *)img;
     if (h->magic != ULOAD_MAGIC || h->version != ULOAD_VERSION ||
@@ -75,9 +88,11 @@ static bool uload_spawn_at(uint32_t i) {
     {
         uload_ent_t *e = (uload_ent_t *)(img + 512 + i * sizeof(uload_ent_t));
         if (e->off_sectors >= ULOAD_SECTORS ||
-            e->size == 0 || e->size > 15 * 512u ||
+            e->size == 0 || e->size > 31 * 512u ||
+            e->memsz > 128 * 1024u ||      /* sanity bound on bss      */
             e->off_sectors * 512ull + e->size > sizeof(img))
             return false;
+        uint32_t mem = e->memsz > e->size ? e->memsz : e->size;
         e->name[15] = 0;                  /* bounded print */
 
         /* every ring-3 program now runs in a PRIVATE address space:
@@ -88,21 +103,34 @@ static bool uload_spawn_at(uint32_t i) {
         process_t *pr = process_create_user(e->name, 0);
         if (!pr)
             return false;
-        uint32_t pages = (e->size + 4095) / 4096;
+        uint32_t pages = (mem + 4095) / 4096;
         for (uint32_t p = 0; p < pages; p++) {
             uint64_t fr = pmm_alloc();
             if (!fr)
                 return false;
+            /* BUG-066: the copy window's leaf PTE is shared across
+             * address spaces (PML4[400]) - this staging loop used it
+             * WITHOUT the BUG-024 window lock, so a concurrent fork or
+             * spawn on another core could unmap it under the memcpy
+             * (page fault at PAGE_COPY_VA). Hold the lock with
+             * interrupts off per page. */
+            uint64_t wl = spin_lock_irqsave(&page_window_lock);
             if (!page_map(PAGE_COPY_VA, fr, PAGE_PRESENT | PAGE_WRITE)) {
+                spin_unlock_irqrestore(&page_window_lock, wl);
                 pmm_free(fr);
                 return false;
             }
             uint32_t off = e->off_sectors * 512 + p * 4096;
-            uint32_t n = e->size - p * 4096;
+            uint32_t n = e->size > p * 4096 ? e->size - p * 4096 : 0;
             if (n > 4096)
                 n = 4096;
-            memcpy((void *)(uintptr_t)PAGE_COPY_VA, img + off, n);
+            uint8_t *w = (uint8_t *)(uintptr_t)PAGE_COPY_VA;
+            if (n)
+                memcpy(w, img + off, n);
+            for (uint32_t z = n; z < 4096; z++)
+                w[z] = 0;              /* payload tail + bss is zeroed */
             page_unmap(PAGE_COPY_VA);
+            spin_unlock_irqrestore(&page_window_lock, wl);
             if (!page_map_into(pr->pml4_phys, e->entry + p * 4096ull, fr,
                                PAGE_PRESENT | PAGE_WRITE | PAGE_USER)) {
                 pmm_free(fr);

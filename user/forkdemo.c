@@ -57,7 +57,7 @@ static void num2dec(char *dst, long v) {   /* v < 100 for our uses */
 static const char parent_magic[] = "PARENT-MAGIC-X";
 static const char child_magic[]  = "CHILD-PATTERN-";
 
-void _start(void) {
+__attribute__((section(".text.first"))) void _start(void) {
     long pid = sys1(SYS_GETPID, 0);
     char d[12];
     num2dec(d, pid);

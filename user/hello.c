@@ -17,7 +17,7 @@ static long sys3(long n, long a, long b, long c) {
     return r;
 }
 
-void _start(void) {
+__attribute__((section(".text.first"))) void _start(void) {
     static const char msg[] =
         "hello from ring 3: userland alive via int 0x80\n";
     sys3(SYS_WRITE, 1, (long)msg, (long)(sizeof(msg) - 1));
