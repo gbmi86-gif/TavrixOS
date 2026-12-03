@@ -1,8 +1,0 @@
-/mnt/d/TavrixOS/build/CMakeFiles/tavrix.elf.dir
-/mnt/d/TavrixOS/build/CMakeFiles/bootasm.dir
-/mnt/d/TavrixOS/build/CMakeFiles/tavrix_user.dir
-/mnt/d/TavrixOS/build/CMakeFiles/images.dir
-/mnt/d/TavrixOS/build/CMakeFiles/run.dir
-/mnt/d/TavrixOS/build/CMakeFiles/run-iso.dir
-/mnt/d/TavrixOS/build/CMakeFiles/edit_cache.dir
-/mnt/d/TavrixOS/build/CMakeFiles/rebuild_cache.dir
