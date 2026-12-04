@@ -11,12 +11,14 @@
 #include "cpu/cpu.h"
 #include "apic/apic.h"
 #include "smp/smp.h"
+#include "../scheduler/scheduler.h"
 #include "video/video.h"
 #include "io/io.h"
 #include "io/mouse.h"
 #include "fs/ramfs.h"
 #include "fs/ata.h"
 #include "fs/tfsd.h"
+#include "../user/uload.h"
 #include "fs/tdf.h"
 #include "fs/diskman.h"
 #include "fs/store.h"
@@ -194,6 +196,19 @@ static void test_crypto(void) {
     sig[40] ^= 0x40;
     ok = ok && !sig_verify(pk, "TavrixOS", 8, sig);
     test_report("crypto ed25519 sign/verify (RFC8032-T1)", ok);
+
+    /* 0.22.0: userarc signature gate - the real archive record must
+     * verify, a one-byte-tampered copy must be refused (needs ATA +
+     * the signed image from mkimage.py) */
+    ok = uload_sig_selftest(false) && uload_sig_selftest(true);
+    test_report("sec userarc ed25519 (real passes, tampered refused)", ok);
+
+    /* 0.25.0: per-binary TFSC gate - every program's own signature must
+     * verify against its payload, and a flipped byte in binary #0 must
+     * fail exactly that record while the rest stay green */
+    ok = uload_tfsec_selftest(false) && uload_tfsec_selftest(true);
+    test_report("sec tfsec per-binary signatures (real passes, tampered "
+                "refused)", ok);
 
     /* ack + uuid */
     ack_t a;
@@ -539,6 +554,24 @@ static void test_ramfs(void) {
     test_report("ramfs create/read/write/delete", ok);
 }
 
+static void test_store_trash(void) {
+    /* 0.25.0 trash bin: quarantined file leaves the root, keeps its
+       bytes in trash/, comes back on restore and vanishes on purge */
+    const char *body = "trash roundtrip payload";
+    bool ok = store_put("trashprobe.txt", body, 23);
+    uint32_t len = 0;
+    ok = ok && store_trash("trashprobe.txt");
+    ok = ok && !store_size("trashprobe.txt", &len);
+    ok = ok && store_size("trash/trashprobe.txt", &len) && len == 23;
+    ok = ok && store_restore("trashprobe.txt");
+    ok = ok && store_size("trashprobe.txt", &len) && len == 23;
+    ok = ok && store_trash("trashprobe.txt") && store_trash_purge();
+    ok = ok && !store_size("trash/trashprobe.txt", &len);
+    ok = ok && store_trash("demo.txt") &&        /* shell-visible sample */
+         store_restore("demo.txt");
+    test_report("store trash bin: trash/restore/purge roundtrip", ok);
+}
+
 static void test_tfsd(void) {
     /* durability on the ATA image: paths, CRC-checked inodes, journal
        replay after a simulated crash (commit without apply) and inode
@@ -879,6 +912,7 @@ void tests_run_pre_sched(void) {
     test_timer_subsys();
     test_mouse_parse();
     test_ramfs();
+    test_store_trash();
     test_tfsd();
     test_tfsd_format();
     test_tdf_parts();
@@ -1022,49 +1056,72 @@ void tests_launch(void) {
 }
 
 void tests_finish(void) {
+    /* BUG-066: main must block ONCE (saving the boot context properly)
+       before any AP may enter the fairness queue - the sleep below is
+       that block. The gate open + a bounded join window make the
+       handoff deterministic and diagnosable instead of racy. */
+    thread_sleep_ms(100);
+    sched_ap_release_open();               /* parked APs may join now    */
+    kprintf("[test] phase 2: ap release open - join window 2000 ms\n");
+    {
+        uint64_t dl = timer_ms() + 2000;
+        while (!__atomic_load_n(&sched_ap_joined, __ATOMIC_ACQUIRE) &&
+               timer_ms() < dl)
+            thread_sleep_ms(20);
+    }
+    if (!__atomic_load_n(&sched_ap_joined, __ATOMIC_ACQUIRE))
+        kprintf("[test] phase 2: ap join timeout - continuing bsp-only\n");
+
     kprintf("\n--- TavrixOS self tests (phase 2, threaded) ---\n");
 
     /* fairness measurement window. BUG-063: the three strands are pinned
      * to the BSP, so they contend for one core on ANY cpu count - the
-     * window runs unconditionally and the old SKIP is gone. */
+     * window runs unconditionally and the old SKIP is gone. 0.23.0: the
+     * once-per-second inline diag print is GONE - it was a second diag
+     * instance with its own time base (t counted from the window start)
+     * and a short format, interleaving with the master timer heartbeat
+     * (t=1010ms between t=4003/t=5003 in the 0.22.0 log); the heartbeat
+     * already covers the window with the full format. */
     uint64_t started = timer_ms();
-    while (timer_ms() - started < FAIR_SECONDS * 1000) {
+    while (timer_ms() - started < FAIR_SECONDS * 1000)
         thread_sleep_ms(50);
-        if ((timer_ms() - started) % 1000 < 50) {     /* once per second */
-            kprintf("[diag] t=%llums irq0/ipi:", (unsigned long long)(timer_ms() - started));
-            for (uint32_t c = 0; c < smp_cpu_count() && c < 4; c++)
-                kprintf(" c%u=%u/%u", c, timer_irq0_count(c), sched_ipi_count(c));
-            kprintf("\n");
-        }
-    }
     fair_stop = true;
     thread_sleep_ms(100);              /* let them observe the flag */
 
+    /* BUG-072: the fairness line used to be emitted in five kprintf
+     * calls - composable only as one buffer, one call */
     uint64_t total = fair_count[0] + fair_count[1] + fair_count[2];
-    kprintf("[test] fairness: ");
-    for (int i = 0; i < 3; i++) {
-        uint64_t share = total ? fair_count[i] * 100 / total : 0;
-        kprintf("nice%d w=%llu %llu%% ", (int)(i * 5 - 5),
-                (unsigned long long)fair_weight[i],
-                (unsigned long long)share);
-    }
-    kprintf("(expected %llu%%/%llu%%/%llu%%)\n",
-            (unsigned long long)(fair_weight[0] * 100 / (fair_weight[0] + fair_weight[1] + fair_weight[2])),
-            (unsigned long long)(fair_weight[1] * 100 / (fair_weight[0] + fair_weight[1] + fair_weight[2])),
-            (unsigned long long)(fair_weight[2] * 100 / (fair_weight[0] + fair_weight[1] + fair_weight[2])));
+    char lb[192];
+    int ln = ksprintf(lb, sizeof(lb), "[test] fairness:");
+    for (int i = 0; i < 3 && ln < (int)sizeof(lb) - 1; i++)
+        ln += ksprintf(lb + ln, sizeof(lb) - (size_t)ln, " nice%d w=%llu %llu%%",
+                       (int)(i * 5 - 5), (unsigned long long)fair_weight[i],
+                       (unsigned long long)(total ? fair_count[i] * 100 / total : 0));
+    if (ln < (int)sizeof(lb) - 1)
+        ln += ksprintf(lb + ln, sizeof(lb) - (size_t)ln, " (expected %llu%%/%llu%%/%llu%%)",
+                       (unsigned long long)(fair_weight[0] * 100 / (fair_weight[0] + fair_weight[1] + fair_weight[2])),
+                       (unsigned long long)(fair_weight[1] * 100 / (fair_weight[0] + fair_weight[1] + fair_weight[2])),
+                       (unsigned long long)(fair_weight[2] * 100 / (fair_weight[0] + fair_weight[1] + fair_weight[2])));
+    kprintf("%s\n", lb);
 
-    /* BUG-063 companion: the pinned strands contend on one core on ANY
-     * cpu count; TCG's coarse 1ms timeslice blurs the top pair (46/43/10
-     * against the 69/22/7 model), so the assertion is: no strand starves
-     * and every share stays within a factor of two of its model share */
+    /* BUG-070 companion: the old factor-of-two bands could not tell a
+     * working scheduler from a flattened one - 45%/43%/11% against the
+     * 69%/22%/7% model passed, because nice -5 and nice 0 grew
+     * vruntime at the SAME per-tick rate under the ceiling (see
+     * scheduler.c charge()). The weights must now actually separate
+     * the strands: every share within 60-140% of its model share AND
+     * strict heavy > base > light with a 1.5x gap between neighbours. */
     bool fair_ok = total > 100;
     for (int i = 0; i < 3; i++) {
         uint64_t expected = fair_weight[i] * 100 /
                             (fair_weight[0] + fair_weight[1] + fair_weight[2]);
         uint64_t got = total ? fair_count[i] * 100 / total : 0;
-        fair_ok = fair_ok && got > 0 && got >= expected / 2 &&
-                  got <= expected * 2 + 5;
+        fair_ok = fair_ok && got > 0 &&
+                  got * 10 >= expected * 6 && got * 10 <= expected * 14 + 20;
     }
+    fair_ok = fair_ok &&
+              fair_count[0] * 3 >= fair_count[1] * 4 &&   /* 69/22 ~ 3.1 */
+              fair_count[1] * 3 >= fair_count[2] * 4;     /* 22/7  ~ 3.1 */
     test_report("scheduler fair-share load distribution", fair_ok);
 
     /* ipc */
@@ -1117,11 +1174,17 @@ void tests_finish(void) {
         for (uint32_t c = 0; c < ncpu && c < 4; c++)
             if (sched_busy_ticks(c) - busy_before[c] > 25)
                 busy_cores++;
-        kprintf("[diag] busy ticks: ");
-        for (uint32_t c = 0; c < ncpu && c < 4; c++)
-            kprintf("c%u=%llu ", c,
-                    (unsigned long long)(sched_busy_ticks(c) - busy_before[c]));
-        kprintf("(spinners served %u/4)\n", served);
+        /* BUG-072: one call per line - the three-piece print could tear
+         * against the other core's console output */
+        char lb[128];
+        int ln = ksprintf(lb, sizeof(lb), "[diag] busy ticks:");
+        for (uint32_t c = 0; c < ncpu && c < 4 && ln < (int)sizeof(lb) - 1; c++)
+            ln += ksprintf(lb + ln, sizeof(lb) - (size_t)ln, " c%u=%llu", c,
+                           (unsigned long long)(sched_busy_ticks(c) - busy_before[c]));
+        if (ln < (int)sizeof(lb) - 1)
+            ksprintf(lb + ln, sizeof(lb) - (size_t)ln,
+                     " (spinners served %u/4)\n", served);
+        kprintf("%s", lb);
         bool smp_ok = served == 4 && busy_cores >= (ncpu > 1 ? 2u : 1u);
         test_report("smp parallel distribution", smp_ok);
     }

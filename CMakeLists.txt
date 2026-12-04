@@ -73,6 +73,7 @@ set(KERNEL_SOURCES
     fs/store.c
     user/syscall.c
     user/uload.c
+    users/user_accounts.c
     gdt/gdt.c
     idt/idt.c
     cpu/cpu.c
@@ -97,6 +98,7 @@ set(KERNEL_SOURCES
     crypto/crypto.c
     crypto/ack.c
     crypto/sigverify.c
+    crypto/tfsec.c
     crypto/ed25519.c
     ipc/uuid.c
     ipc/pmitc.c

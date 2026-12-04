@@ -19,12 +19,12 @@ CFLAGS="-ffreestanding -fno-stack-protector -fno-pic -fno-pie \
 SRCS="kernel/kernel.c kernel/kprintf.c kernel/string.c kernel/tests.c
  kernel/power/power.c
  kernel/power/power_callback.c
- io/io.c io/interrupts.c io/mouse.c time/clock.c fs/ata.c fs/tdf.c fs/tfsd.c fs/diskman.c fs/ramfs.c drivers/drvman.c drivers/devmgr.c drivers/pci.c drivers/blkdev.c drivers/devtree.c drivers/ata_drv.c drivers/serial_drv.c drivers/monitor_drv.c drivers/net_e1000.c drivers/sata_ahci.c drivers/usb_uhci.c user/syscall.c user/uload.c fs/store.c gdt/gdt.c idt/idt.c cpu/cpu.c
+ io/io.c io/interrupts.c io/mouse.c time/clock.c fs/ata.c fs/tdf.c fs/tfsd.c fs/diskman.c fs/ramfs.c drivers/drvman.c drivers/devmgr.c drivers/pci.c drivers/blkdev.c drivers/devtree.c drivers/ata_drv.c drivers/serial_drv.c drivers/monitor_drv.c drivers/net_e1000.c drivers/sata_ahci.c drivers/usb_uhci.c user/syscall.c user/uload.c users/user_accounts.c fs/store.c gdt/gdt.c idt/idt.c cpu/cpu.c
  memory/pmm.c memory/page.c memory/vmm.c memory/heap.c memory/slab.c
  time/time.c time/timer.c time/hpet.c time/pit.c scheduler/scheduler.c threads/threads.c
  process/process.c process/session.c crypto/crc32.c crypto/sha256.c
  crypto/sha512.c crypto/hash.c crypto/salt.c crypto/crypto.c crypto/ack.c
- crypto/sigverify.c crypto/ed25519.c ipc/uuid.c ipc/pmitc.c
+ crypto/sigverify.c crypto/tfsec.c crypto/ed25519.c ipc/uuid.c ipc/pmitc.c
  acpi/acpi.c apic/apic.c smp/smp.c ui/ui.c ui/ui_gfx.c ui/font.c video/video.c gem/gem.c"
 
 ASMS="arch/x86-64/entry.asm arch/x86-64/gdt.asm arch/x86-64/idt.asm

@@ -33,6 +33,7 @@
 #include "threads/threads.h"
 #include "scheduler/scheduler.h"
 #include "process/process.h"
+#include "users/user_accounts.h"
 #include "process/session.h"
 #include "crypto/crypto.h"
 #include "ipc/pmitc.h"
@@ -215,17 +216,24 @@ void kmain(bootinfo_t *bi_phys) {
        next tick (their park stacks are abandoned there) */
     smp_set_ap_hook(sched_ap_enter);
     sched_start();                         /* park the boot context as main */
-    smp_ipi_broadcast_others();            /* APs join NOW, not at first spawn */
+    /* BUG-066: the APs join from tests_finish() AFTER main's first real
+       block - releasing them here could adopt main's virgin boot
+       context (see scheduler.c BUG-066) and wedge the whole run queue */
 
     /* main resumes here whenever the fairness queue picks it again */
     tests_finish();                        /* polls tests, prints verdict */
     kprintf("\nTavrixOS idle - all subsystems alive, waiting on interrupts.\n");
-    {   /* diagnostic: per-core IRQ0 delivery under the SMP scheduler */
-        kprintf("[diag] final irq0/ipi per core:");
-        for (uint32_t c = 0; c < 4; c++)
-            kprintf(" %u:%u/%u", c, timer_irq0_count(c), sched_ipi_count(c));
-        kprintf("\n");
+    {   /* diagnostic: per-core IRQ0 delivery under the SMP scheduler.
+         * BUG-072: composed into ONE line - multi-call kprintf lines
+         * can tear against the other core's output */
+        char lb[128];
+        int ln = ksprintf(lb, sizeof(lb), "[diag] final irq0/ipi per core:");
+        for (uint32_t c = 0; c < 4 && ln < (int)sizeof(lb) - 1; c++)
+            ln += ksprintf(lb + ln, sizeof(lb) - (size_t)ln, " %u:%u/%u", c,
+                           timer_irq0_count(c), sched_ipi_count(c));
+        kprintf("%s\n", lb);
     }
+    users_init();                         /* 0.24.0: account registry   */
     if (gem_start()) {                    /* Gem: graphical desktop v1 */
         for (;;) {
             sti();

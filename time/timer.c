@@ -67,18 +67,32 @@ void timer_irq_handler(void) {
          * BUG-063: diag_beat used to be bumped from EVERY core's tick -
          * the racy counter fired the print at arbitrary seconds and made
          * the IRQ-context kprintf far likelier to land on a core that was
-         * mid console write (the freeze it exposed is fixed by the
-         * re-entrant console lock in io/io.c). Master core only now. */
+         * mid console write (the freeze it exposed is fixed since 0.23.0
+         * by the IRQ-safe console lock in io/io.c - BUG-071). Master core
+         * only now. */
         if (c == 0) {
             static uint32_t diag_beat;
             diag_beat++;
             if (diag_beat % 1000 == 0 && diag_beat <= 10000) {  /* boot window */
                 extern uint32_t sched_ipi_count(uint32_t cpu);
-                kprintf("[diag] t=%llums ncpu=%u irq0/ipi:", (unsigned long long)timer_ms(),
-                        smp_cpu_count());
-                for (uint32_t cc = 0; cc < 4; cc++)
-                    kprintf(" c%u=%u/%u", cc, timer_irq0_count(cc), sched_ipi_count(cc));
-                kprintf(" sent=%u\n", apic_ipi_sends());
+                /* BUG-072: one kprintf call per line - the three-piece
+                 * print let a cross-CPU line tear this one apart
+                 * mid-row (the 0.22.0 log showed the short-format
+                 * tests.c copy interleaving with this one) */
+                char lb[160];
+                int ln = ksprintf(lb, sizeof(lb),
+                                  "[diag] t=%llums ncpu=%u irq0/ipi:",
+                                  (unsigned long long)timer_ms(),
+                                  smp_cpu_count());
+                for (uint32_t cc = 0;
+                     cc < 4 && ln > 0 && ln < (int)sizeof(lb) - 1; cc++)
+                    ln += ksprintf(lb + ln, sizeof(lb) - (size_t)ln,
+                                   " c%u=%u/%u", cc, timer_irq0_count(cc),
+                                   sched_ipi_count(cc));
+                if (ln > 0 && ln < (int)sizeof(lb) - 1)
+                    ksprintf(lb + ln, sizeof(lb) - (size_t)ln, " sent=%u\n",
+                             apic_ipi_sends());
+                kprintf("%s", lb);
             }
         }
     }

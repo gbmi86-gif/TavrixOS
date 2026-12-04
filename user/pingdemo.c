@@ -27,6 +27,14 @@ static long sys3(long n, long a, long b, long c) {
 static void emit(const char *s);
 static void num(long v, char *b);
 
+/* BUG-072: one write() per line - the piecewise MAC emit let a kernel
+ * line tear the header apart ("52:55:0a:forkdemo:" in the 0.22.0
+ * log); the per-seq lines had the same exposure. Kernel console lines
+ * are atomic now, but pieces of ONE user line are only safe inside a
+ * single write() call. */
+static long ap(char *dst, long n, const char *s);
+static void emit_n(const char *s, long len);
+
 __attribute__((section(".text.first"))) void _start(void) {
     uint8_t info[24];
     long gw = sys2(SYS_NET_INFO, (long)info, (long)sizeof(info));
@@ -35,41 +43,47 @@ __attribute__((section(".text.first"))) void _start(void) {
         sys2(2, 1, 0);                 /* exit 1                        */
         __builtin_unreachable();
     }
-    emit("arp ping from ring 3: gateway 10.0.2.2 mac ");
     static const char hx[] = "0123456789abcdef";
+    char lb[96];
+    long n = ap(lb, 0, "arp ping from ring 3: gateway 10.0.2.2 mac ");
     for (int i = 0; i < 6; i++) {
-        char m[3] = { hx[info[i] >> 4], hx[info[i] & 15], i < 5 ? ':' : 0 };
-        emit(m);
+        lb[n++] = hx[info[i] >> 4];
+        lb[n++] = hx[info[i] & 15];
+        if (i < 5)
+            lb[n++] = ':';
     }
-    emit(", tx+rx frames ");
+    n = ap(lb, n, ", tx+rx frames ");
     char b[16];
     num((long)info[16] + ((long)info[17] << 8), b);
-    emit(b);
-    emit("+");
+    n = ap(lb, n, b);
+    n = ap(lb, n, "+");
     num((long)info[20] + ((long)info[21] << 8), b);
-    emit(b);
-    emit("\n");
+    n = ap(lb, n, b);
+    n = ap(lb, n, "\n");
+    emit_n(lb, n);
 
     int okn = 0;
     for (uint16_t seq = 1; seq <= 4; seq++) {
         long ns0 = sys3(10, 0, 0, 0);              /* SYS_CLOCK          */
         long rtt = sys2(SYS_NET_PING, 1500, seq);  /* 1.5s timeout       */
         long ns1 = sys3(10, 0, 0, 0);
-        emit("  seq ");
+        n = ap(lb, 0, "  seq ");
         num(seq, b);
-        emit(b);                               /* BUG-045: digits never printed */
+        n = ap(lb, n, b);                      /* BUG-045: digits never printed */
         if (rtt < 0) {
-            emit(": timeout\n");
+            n = ap(lb, n, ": timeout\n");
+            emit_n(lb, n);
             continue;
         }
         okn++;
-        emit(": reply rtt ");
+        n = ap(lb, n, ": reply rtt ");
         num(rtt, b);
-        emit(b);
-        emit("ms (");
+        n = ap(lb, n, b);
+        n = ap(lb, n, "ms (");
         num((ns1 - ns0) / 1000000, b);
-        emit(b);
-        emit("ms wall)\n");
+        n = ap(lb, n, b);
+        n = ap(lb, n, "ms wall)\n");
+        emit_n(lb, n);
     }
     emit(okn == 4 ? "ping: 4/4 ARP replies - ring-3 network alive\n"
                   : "ping: some replies lost\n");
@@ -80,6 +94,16 @@ static void emit(const char *s) {
     long p = 0;
     while (s[p]) p++;
     sys3(1, 1, (long)s, p);
+}
+
+static void emit_n(const char *s, long len) {
+    sys3(1, 1, (long)s, len);
+}
+
+static long ap(char *dst, long n, const char *s) {
+    while (*s)
+        dst[n++] = *s++;
+    return n;
 }
 
 static void num(long v, char *b) {

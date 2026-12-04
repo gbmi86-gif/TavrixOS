@@ -22,6 +22,9 @@ void    sched_yield(void);
 void    sched_sleep_blocked(uint32_t ms); /* BUG-029: atomic sleep+handoff */
 void    sched_start(void);           /* park boot context as "main"     */
 void    sched_ap_enter(void);        /* secondary core joins the queue  */
+extern volatile int          sched_ap_release;
+extern volatile unsigned int sched_ap_joined;
+void    sched_ap_release_open(void); /* main opens the join gate        */
 void    sched_finish_switch(void);   /* every switch_ctx resume: unlock+adopt */
 void    sched_ipi_handler(isr_frame_t *f); /* broadcast tick: EOI + sched_tick */
 uint32_t sched_ipi_count(uint32_t cpu);   /* diagnostic: IPIs per core */

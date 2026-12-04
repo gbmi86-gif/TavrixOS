@@ -24,6 +24,7 @@
 #include "../time/clock.h"
 #include "../fs/tfsd.h"
 #include "../fs/tdf.h"
+#include "../fs/store.h"
 #include "../fs/diskman.h"
 #include "../fs/store.h"
 #include "../drivers/net_e1000.h"
@@ -31,6 +32,7 @@
 #include "../cpu/spinlock.h"
 #include "../kernel/kprintf.h"
 #include "../kernel/string.h"
+#include "../smp/smp.h"
 
 static volatile long     g_exit_code   = -1;
 static volatile int      g_exit_seen;
@@ -168,6 +170,15 @@ static void syscall_handler(isr_frame_t *f) {
     if ((f->cs & 3) == 3)
         g_last_user_cs = f->cs;          /* CPL-3 evidence for the tests */
     tcb_t *cur = sched_current();
+    /* BUG-073 probe: a CPL-3 syscall served while g_current points at
+     * an idle TCB is THE desync - the ring-3 context on the CPU belongs
+     * to a real task but the per-cpu current (and therefore TSS.rsp0,
+     * armed by the last finish_switch) says idle. Log the moment with
+     * the syscall number, before any exit path can muddy the picture. */
+    if (cur == sched_idle() && (f->cs & 3) == 3)
+        kprintf("[bug073] CPL-3 syscall %llu on idle-named current "
+                "tid %u '%s' cpu %u\n", (unsigned long long)f->rax,
+                (unsigned)cur->id, cur->name, (unsigned)smp_cpu_index());
     uint64_t tid = cur ? cur->id : 0;
     ufile_t *uf = (cur && cur->owner) ? cur->owner->files : 0;
 
@@ -284,6 +295,15 @@ static void syscall_handler(isr_frame_t *f) {
         f->rax = (cur && cur->owner) ? (long)cur->owner->id : 0;
         break;
     case SYS_EXIT:
+        /* 0.20.9: announce FIRST - the exit line in the log now precedes
+           the file flush and AS teardown, so a wedge in either shows up
+           as "exit line printed, then silence" and pins the culprit.
+           BUG-073 probe: tid/cpu expose a stale g_current (an exit line
+           naming "idle" while a real task exits means the per-cpu
+           current pointer desynced from the actually-running context) */
+        kprintf("[user] %s exited with code %u (tid %u cpu %u)\n",
+                cur ? cur->name : "?", (unsigned)f->rdi,
+                cur ? (unsigned)cur->id : 0, (unsigned)smp_cpu_index());
         g_exit_code = (long)f->rdi;
         g_exit_seen = 1;
         if (cur && cur->owner) {
@@ -292,8 +312,6 @@ static void syscall_handler(isr_frame_t *f) {
         }
         if (cur)
             record_exit(cur->name, (long)f->rdi);
-        kprintf("[user] %s exited with code %u\n",
-                cur ? cur->name : "?", (unsigned)f->rdi);
         if (cur && strncmp(cur->name, "sh", THREAD_NAME_MAX) == 0 &&
             g_stdin_user_mode) {
             g_stdin_user_mode = 0;     /* keyboard back to the kernel  */
@@ -307,7 +325,10 @@ static void syscall_handler(isr_frame_t *f) {
         f->rax = g_last_uptime;
         break;
     case SYS_NET_INFO: {                   /* 0.20.0: NIC facts to ring 3 */
-        if (!f->rdi || f->rsi < 24) {
+        /* 0.20.9 security gate: the 24-byte reply is written straight
+           into ring-3 memory - without a window check a kernel-half
+           pointer would hand kernel memory over to userland */
+        if (!f->rdi || f->rsi < 24 || !user_mem_ok(f->rdi, 24)) {
             f->rax = -1;
             break;
         }
@@ -337,6 +358,56 @@ static void syscall_handler(isr_frame_t *f) {
                                               erases a disk on its own  */
         f->rax = store_format() ? 0 : -1;
         break;
+    case SYS_FS_TRASH: {                   /* 0.25.0 trash bin: op 1 trash
+                                              a file / 2 restore / 3 purge;
+                                              the arg is ring-3 memory and
+                                              goes through copy_user_str
+                                              like every other path */
+        long op = f->rdi;
+        if (op != 1 && op != 2 && op != 3) {
+            f->rax = -1;
+            break;
+        }
+        char p[STORE_PATH_MAX];
+        if (op != 3) {
+            if (!copy_user_str(p, f->rsi, sizeof(p) - 1)) {
+                f->rax = -1;
+                break;
+            }
+        } else
+            p[0] = 0;
+        f->rax = op == 1 ? (store_trash(p) ? 0 : -1)
+               : op == 2 ? (store_restore(p) ? 0 : -1)
+                         : (store_trash_purge() ? 0 : -1);
+        break;
+    }
+    case SYS_FS_TRASH_LIST: {              /* 0.25.0: one NUL-terminated
+                                              name per line into the
+                                              gated ring-3 buffer */
+        if (!f->rdi || f->rsi < 2 || !user_mem_ok(f->rdi, (uint32_t)f->rsi)) {
+            f->rax = -1;
+            break;
+        }
+        store_ent_t ents[32];
+        unsigned n = 0;
+        if (!store_trash_list(ents, 32, &n)) {
+            f->rax = -1;
+            break;
+        }
+        uint8_t *u = (uint8_t *)(uintptr_t)f->rdi;
+        uint32_t cap = (uint32_t)f->rsi, o = 0;
+        for (unsigned i = 0; i < n; i++) {
+            for (unsigned c = 0; ents[i].name[c]; c++)
+                if (o + 2 < cap)
+                    u[o++] = (uint8_t)ents[i].name[c];
+            if (o + 2 < cap)
+                u[o++] = '\n';
+        }
+        if (o < cap)
+            u[o] = 0;
+        f->rax = (long)n;
+        break;
+    }
     case SYS_PARTCTL: {                    /* 0.20.2: TDF disk manager   */
         long op = f->rdi;
         if (op == 0) {                     /* list: tdf_part_t entries;

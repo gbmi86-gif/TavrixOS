@@ -175,3 +175,102 @@ bool store_list(const char *path, store_ent_t *out, unsigned max,
 uint32_t store_used_bytes(void) {
     return on_disk ? tfsd_used_bytes() : ramfs_used_bytes();
 }
+
+/* ---- 0.25.0: trash bin -------------------------------------------------
+ * Deletes used to vanish on the spot; the agreed trash_bin quarantines
+ * them under "trash/" so the shell can list, restore or purge. Files
+ * only (a directory would need recursive moves); the payload copies
+ * through a bounded buffer - trash is for the store's small files. */
+#define STORE_TRASH_DIR   "trash"
+#define STORE_TRASH_CAP   3072u         /* quarantine buffer bound       */
+
+static bool trash_dir_ready(void) {
+    uint32_t size = 0;
+    bool is_dir = false;
+    if (store_stat(STORE_TRASH_DIR, &size, &is_dir) && is_dir)
+        return true;
+    return store_mkdir(STORE_TRASH_DIR);
+}
+
+/* last path component, bounded */
+static void trash_base(const char *path, char *out, unsigned cap) {
+    const char *p = path;
+    for (const char *s = path; *s; s++)
+        if (*s == '/')
+            p = s + 1;
+    unsigned i = 0;
+    for (; i + 1 < cap && p[i]; i++)
+        out[i] = p[i];
+    out[i] = 0;
+}
+
+bool store_trash(const char *path) {
+    uint32_t len = 0;
+    if (!path || !*path || !store_size(path, &len))
+        return false;                  /* missing path, or a directory  */
+    if (len > STORE_TRASH_CAP)
+        return false;
+    static uint8_t buf[STORE_TRASH_CAP];
+    uint32_t got = 0;
+    if (!store_get(path, buf, len, &got) || got != len)
+        return false;
+    if (!trash_dir_ready())
+        return false;
+    char base[64], dst[STORE_PATH_MAX];
+    trash_base(path, base, sizeof(base));
+    unsigned o = sf_app(dst, 0, sizeof(dst), STORE_TRASH_DIR "/");
+    o = sf_app(dst, o, sizeof(dst), base);
+    dst[o] = 0;
+    if (!store_put(dst, buf, len))
+        return false;
+    return store_delete(path);
+}
+
+bool store_restore(const char *name) {
+    uint32_t len = 0;
+    char src[STORE_PATH_MAX], dst[STORE_PATH_MAX];
+    if (!name || !*name)
+        return false;
+    unsigned o = sf_app(src, 0, sizeof(src), STORE_TRASH_DIR "/");
+    o = sf_app(src, o, sizeof(src), name);
+    src[o] = 0;
+    if (!store_size(src, &len) || len > STORE_TRASH_CAP)
+        return false;
+    static uint8_t buf[STORE_TRASH_CAP];
+    uint32_t got = 0;
+    if (!store_get(src, buf, len, &got) || got != len)
+        return false;
+    trash_base(name, dst, sizeof(dst));
+    if (!store_put(dst, buf, len))
+        return false;
+    return store_delete(src);
+}
+
+bool store_trash_list(store_ent_t *out, unsigned max, unsigned *n_out) {
+    return store_list(STORE_TRASH_DIR, out, max, n_out);
+}
+
+bool store_trash_purge(void) {
+    store_ent_t ents[32];
+    unsigned n = 0;
+    if (!store_trash_list(ents, 32, &n))
+        return false;
+    bool all = true;
+    for (unsigned i = 0; i < n; i++) {
+        char p[STORE_PATH_MAX];
+        unsigned o = sf_app(p, 0, sizeof(p), STORE_TRASH_DIR "/");
+        o = sf_app(p, o, sizeof(p), ents[i].name);
+        p[o] = 0;
+        if (!store_delete(p))
+            all = false;
+    }
+    return all;
+}
+
+unsigned store_trash_count(void) {
+    unsigned n = 0;
+    store_ent_t ents[32];
+    if (!store_trash_list(ents, 32, &n))
+        return 0;
+    return n;
+}

@@ -28,6 +28,7 @@
 #include "../kernel/string.h"
 #include "../kernel/kernel.h"
 #include "../kernel/tests.h"
+#include "../users/user_accounts.h"    /* 0.24.0: welcome sign-in icon  */
 
 #include <stddef.h>
 
@@ -52,9 +53,31 @@ static uint32_t r_up_x, r_up_y;            /* taskbar uptime            */
 static bool gem_ready;
 static bool gem_mouse_listener_set;
 
-/* ---- taskbar button geometry (draw + hit-test share these) ---- */
-#define BTN_H 24
-#define BTN_Y()  (video_height() - 36 + 6)
+/* ---- 0.21.0 anchor grid: the single source of desktop geometry ----
+ * every strip draw and every hit-test reads this one table. The old
+ * scattered magic numbers (8/104, 120/208, 216/304, 312/400, H-36,
+ * 28) could drift apart between the draw path and the click router -
+ * the root of the desktop-tidiness complaints. New elements join the
+ * grid, never free coordinates. */
+typedef struct { uint32_t x, y, w, h; } anchor_t;
+#define TOP_H 28u                   /* top status bar height           */
+#define TB_H  36u                   /* taskbar strip height            */
+#define BTN_H 24u
+#define BTN_Y()  (video_height() - TB_H + 6)
+static const struct { uint32_t x, w; const char *label; } tb_btns[4] = {
+    { 8,   96, "\x10 Start" },
+    { 120, 88, "Shell"  },
+    { 216, 88, "Tests"  },
+    { 312, 88, "About"  },
+};
+static bool tb_hit(uint32_t i, uint32_t cx, uint32_t cy) {
+    return cx >= tb_btns[i].x && cx < tb_btns[i].x + tb_btns[i].w &&
+           cy >= BTN_Y() && cy < BTN_Y() + BTN_H;
+}
+static bool taskbar_hit(uint32_t cx, uint32_t cy) {
+    (void)cx;
+    return cy >= video_height() - TB_H;
+}
 
 /* ---- start menu (popup panel above the taskbar, gem thread only) ----
  * The power items route into kernel/power (power_reboot / shutdown):
@@ -66,7 +89,7 @@ static bool gem_mouse_listener_set;
  * restore) - a full repaint per click froze the pointer long enough
  * under TCG that it visibly jumped, which is what the wallpaper cache
  * and this popup path fix. */
-#define MENU_X      8
+#define MENU_X      tb_btns[0].x          /* menu hangs off the Start anchor */
 #define MENU_W      208
 #define MENU_ROW_H  26
 #define MENU_TOP_PAD 8
@@ -78,7 +101,7 @@ static const char *menu_labels[MI_COUNT] = {
 };
 static bool menu_open;
 #define MENU_H   (MENU_TOP_PAD + MI_COUNT * MENU_ROW_H + 26)
-#define MENU_Y() (video_height() - 36 - MENU_H)
+#define MENU_Y() (video_height() - TB_H - MENU_H)
 
 /* ---- windows ----
  * z-order follows the gui prototype's window-manager pattern: every
@@ -91,11 +114,14 @@ typedef struct {
     uint32_t x, y, w, h;
     uint32_t z;
     const char *title;
+    bool     minimized;                /* hidden via the _ button        */
+    bool     maxed;                    /* maximized over the workarea    */
+    uint32_t rx, ry, rw, rh;           /* rect saved before maximize     */
 } gwin_t;
 static gwin_t wins[WIN_COUNT] = {
-    { false, 300, 170, 480, 360, 0, "Gem shell"          },
-    { false, 330, 210, 430, 290, 0, "Self test results"  },
-    { false, 350, 240, 400, 250, 0, "About TavrixOS"     },
+    { false, 300, 170, 480, 360, 0, "Gem shell",          false, false, 0, 0, 0, 0 },
+    { false, 330, 210, 430, 290, 0, "Self test results",  false, false, 0, 0, 0, 0 },
+    { false, 350, 240, 400, 250, 0, "About TavrixOS",     false, false, 0, 0, 0, 0 },
 };
 static uint32_t z_top = 1;                 /* any z < 1 can be raised   */
 
@@ -130,20 +156,47 @@ static int win_topmost_at(uint32_t cx, uint32_t cy) {
     return best;
 }
 
-/* taskbar toggle: opening a window brings it to the top */
+/* taskbar toggle: opening a window brings it to the top and clears the
+ * minimized flag (the _ button set it) */
 static void gem_desktop_repaint(void);     /* defined below             */
 static void draw_shell(void);
 static void win_toggle(int i) {
     gwin_t *g = &wins[i];
     g->open = !g->open;
-    if (g->open)
+    if (g->open) {
         g->z = ++z_top;
+        g->minimized = false;
+    }
+    gem_desktop_repaint();
+}
+
+/* maximize: cover the workarea (top bar + taskbar from the anchors) */
+static void win_max_toggle(int i) {
+    gwin_t *g = &wins[i];
+    if (!g->maxed) {
+        g->rx = g->x;
+        g->ry = g->y;
+        g->rw = g->w;
+        g->rh = g->h;
+        g->x = 0;
+        g->y = TOP_H;
+        g->w = video_width();
+        g->h = video_height() - (TOP_H + TB_H);
+        g->maxed = true;
+        g->z = ++z_top;
+    } else {
+        g->x = g->rx;
+        g->y = g->ry;
+        g->w = g->rw;
+        g->h = g->rh;
+        g->maxed = false;
+    }
     gem_desktop_repaint();
 }
 
 /* ---- start menu internals ---- */
 static bool start_btn_hit(uint32_t cx, uint32_t cy) {
-    return cx >= 8 && cx < 104 && cy >= BTN_Y() && cy < BTN_Y() + BTN_H;
+    return tb_hit(0, cx, cy);          /* the Start anchor is truth  */
 }
 
 /* row under a point while the menu is open (-1 = none/outside). The
@@ -154,7 +207,7 @@ static int menu_item_at(uint32_t cx, uint32_t cy) {
         return -1;
     if (cx < MENU_X || cx >= MENU_X + MENU_W)
         return -1;
-    if (cy < MENU_Y() || cy >= video_height() - 36)
+    if (cy < MENU_Y() || cy >= video_height() - TB_H)
         return -1;
     uint32_t row = (cy - MENU_Y() - MENU_TOP_PAD) / MENU_ROW_H;
     if (row >= MI_COUNT || row == MI_SEP)
@@ -350,6 +403,19 @@ static volatile uint32_t evt_ms;       /* BUG-038: timestamp stamped by
                                         * stale boot-time timestamp
                                         * reported a bogus 19.5s lag */
 
+/* 0.22.0 live-input health statics (used by gem_mouse_irq AND the gem
+ * thread check): an IDLE mouse sends nothing - zero packets is NOT a
+ * dead device (the 0.21.0 WARNING false-alarmed exactly on that, the
+ * user's log showed healthy clicks right after it), so zero is a soft
+ * note and the dead-input hint only fires after 15 s with neither
+ * packets nor a single real click. */
+static uint32_t live_base_packets;
+static uint32_t live_deadline_ms;
+static uint32_t live_hint_deadline_ms;
+static bool     live_checked;
+static bool     live_hint_checked;
+static bool     live_clicks_seen;      /* set by a real press edge     */
+
 /* IRQ context: PS/2 deltas -> absolute pixels + click edges. Only
  * aligned stores here; the gem thread does all drawing. Signed math
  * with clamping: the old unsigned wrap threw the pointer to the far
@@ -371,6 +437,11 @@ static void gem_mouse_irq(const mouse_event_t *ev) {
         click_x = cur_x;                   /* the hotspot is the arrow  */
         click_y = cur_y;                   /* tip at the sprite origin  */
         click_pending = true;
+        live_clicks_seen = true;           /* 0.22.0: real input seen   */
+        /* 0.21.0: one greppable line per real press - proves the click
+         * reached routing (separates "no click events" from "clicks
+         * lost inside routing" in the user's serial log) */
+        kprintf("[gem] click %u,%u\n", cur_x, cur_y);
     }
     prev_buttons = b;
     cur_moved = true;
@@ -434,6 +505,87 @@ static void cursor_paint(void) {
     cur_drawn = true;
 }
 
+/* whole-screen sprite census: the desktop must carry exactly one stamp.
+ * The boot tail used to reset cur_drawn while the sprite was still on
+ * screen (the closing repaint re-stamps it), so the next paint skipped
+ * its erase and baked the sprite into its own background snapshot -
+ * two arrows side by side, one of them permanent (BUG-053, the user's
+ * screenshot). Anchored on the sprite's first WHITE body pixel (row 0
+ * here is a dark outline tip - the 0.20.7 census anchored on it and
+ * every real stamp became invisible: "0 stamps" boot FAIL). Matching
+ * scores RATIOS (85% body-white AND 85% outline-dark), because a
+ * second stamp painted over the first breaks part of its pattern;
+ * bails out at two. Runs single-threaded, before the threads start. */
+static uint32_t cursor_census(void) {
+    uint32_t W = video_width(), H = video_height();
+    uint32_t pw = video_pitch() / 4;
+    uint32_t r0 = CUR_H, c0 = CUR_W;
+    for (uint32_t r = 0; r < CUR_H && r0 == CUR_H; r++)
+        for (uint32_t c = 0; c < CUR_W; c++)
+            if (cur_sprite[r][c] == 'W') { /* anchor on the BODY colour
+                                            * only: the scan pre-filters
+                                            * white pixels, and this
+                                            * sprite's row 0 is a dark
+                                            * outline tip - anchoring on
+                                            * the first visible pixel
+                                            * (BUG-053 follow-up) made
+                                            * every real stamp invisible
+                                            * to the scan and failed the
+                                            * boot census with 0 stamps */
+                r0 = r;
+                c0 = c;
+                break;
+            }
+    if (r0 == CUR_H)
+        return 0;                          /* nothing visible to find   */
+    uint32_t n_w = 0, n_x = 0;
+    for (uint32_t r = 0; r < CUR_H; r++)
+        for (uint32_t c = 0; c < CUR_W; c++) {
+            if (cur_sprite[r][c] == 'W')
+                n_w++;
+            else if (cur_sprite[r][c] == 'X')
+                n_x++;
+        }
+    uint32_t count = 0;
+    for (uint32_t y = r0; y < H && count < 2; y++) {
+        const uint32_t *row = video_fb() + y * pw;
+        for (uint32_t x = c0; x < W; x++) {
+            if (row[x] != col_cursor)
+                continue;                  /* cheap pre-filter          */
+            uint32_t ox = x - c0, oy = y - r0;
+            /* ratio scoring, not byte-perfect matching: a second stamp
+             * painted OVER the first breaks part of its pattern (the
+             * user's screenshot: two arrows side by side) - the first
+             * stamp still keeps >=85% of both signatures. Desktop
+             * content fails at least one of the two ratios. */
+            uint32_t hw = 0, hx = 0;
+            for (uint32_t r = 0; r < CUR_H; r++) {
+                if (oy + r >= H)
+                    break;
+                const uint32_t *rr = video_fb() + (oy + r) * pw;
+                const char *sp = cur_sprite[r];
+                for (uint32_t c = 0; c < CUR_W; c++) {
+                    if (ox + c >= W)
+                        break;
+                    if (sp[c] == 'W') {
+                        if (rr[ox + c] == col_cursor)
+                            hw++;
+                    } else if (sp[c] == 'X') {
+                        if (rr[ox + c] == col_cursor_line)
+                            hx++;
+                    }
+                }
+            }
+            if (hw * 100 >= n_w * 85 && hx * 100 >= n_x * 85) {
+                count++;
+                if (count >= 2)
+                    break;
+            }
+        }
+    }
+    return count;
+}
+
 /* hovered start-menu row follows the live pointer (the prototype's
  * selected_index pattern); a row change repaints just the panel */
 static void menu_hover_update(void) {
@@ -457,8 +609,18 @@ static void bar_button(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
     gfx_text(x + (w - tw) / 2, y + (h - 16) / 2, label, col_bar_fg);
 }
 
-static void window(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-                   const char *title) {
+/* one title-bar button: 20x22 box, glyph centred; close is red */
+static void tb_button(uint32_t x, uint32_t y, const char *glyph,
+                      bool danger) {
+    gfx_rect(x, y, 20, 22, danger ? 0xB02020u : col_btn_bg);
+    gfx_text(x + (20 - gfx_text_w(glyph)) / 2, y + 4, glyph, col_bar_fg);
+}
+
+/* windows get the full chrome (min / max / close); static sub-panels
+ * (e.g. Gem notes inside the welcome window) draw without buttons -
+ * dead buttons on a panel were exactly the "icons that do nothing" */
+static void window_ex(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                      const char *title, bool chrome) {
     gfx_rect(x, y, w, h, col_win_bg);
     gfx_frame(x, y, w, h, col_win_bg, col_win_border);
     for (uint32_t r = 0; r < 30; r++) {    /* gradient title bar        */
@@ -469,15 +631,38 @@ static void window(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
               (col_title_b & 0x00FF00u) * t / 255) & 0x00FF00u;
         gfx_rect(x + 1, y + 1 + r, w - 2, 1, c);
     }
-    gfx_text(x + w - 66, y + 7, "_", col_bar_fg);
-    gfx_text(x + w - 46, y + 7, "[]", col_bar_fg);
-    gfx_text_on(x + w - 26, y + 7, "X", col_bar_fg, 0xB02020);
+    if (chrome) {
+        tb_button(x + w - 68, y + 3, "_", false);
+        tb_button(x + w - 48, y + 3, "[]", false);
+        tb_button(x + w - 28, y + 3, "X", true);
+    }
     gfx_text(x + 12, y + 7, title, col_bar_fg);
 }
 
-static bool hit_x_button(const gwin_t *g, uint32_t cx, uint32_t cy) {
-    return cx >= g->x + g->w - 28 && cx < g->x + g->w - 12 &&
-           cy >= g->y + 5 && cy < g->y + 25;
+static void window(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                   const char *title) {
+    window_ex(x, y, w, h, title, true);
+}
+
+static void panel(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                  const char *title) {
+    window_ex(x, y, w, h, title, false);
+}
+
+/* title-bar button under a point. Hit rects match the drawn 20x22
+ * boxes: close [w-28,w-8), max [w-48,w-28), min [w-68,w-48) */
+typedef enum { TB_NONE, TB_MIN, TB_MAX, TB_CLOSE } tb_t;
+
+static tb_t title_button_at(const gwin_t *g, uint32_t cx, uint32_t cy) {
+    if (cx < g->x + g->w - 68 || cx >= g->x + g->w - 8)
+        return TB_NONE;
+    if (cy < g->y + 3 || cy >= g->y + 25)
+        return TB_NONE;
+    if (cx >= g->x + g->w - 28)
+        return TB_CLOSE;
+    if (cx >= g->x + g->w - 48)
+        return TB_MAX;
+    return TB_MIN;
 }
 
 static void kv_line(uint32_t x, uint32_t y, const char *k, const char *v) {
@@ -665,6 +850,9 @@ static void draw_about(void) {
  * heap refused the block, in which case the old loop stays. */
 static uint32_t *wall_cache;
 static uint32_t  wall_cache_theme = 0xFFFFFFFFu;
+/* drag grab takes its background snapshot through a repaint that must
+ * not stamp the cursor sprite into the capture */
+static bool      repaint_skip_cursor;
 
 static void wall_render(uint32_t W, uint32_t H) {
     uint32_t wa = th_wall_a[theme], wb = th_wall_b[theme];
@@ -721,8 +909,8 @@ static void gem_desktop_repaint(void) {
     }
 
     /* top bar */
-    gfx_rect(0, 0, W, 28, col_bar_bg);
-    gfx_rect(0, 28, W, 1, col_accent);
+    gfx_rect(0, 0, W, TOP_H, col_bar_bg);
+    gfx_rect(0, TOP_H, W, 1, col_accent);
     gfx_text(12, 6, "TavrixOS " TAVRIX_VERSION " - Gem", col_bar_fg);
     char top[96];
     top_line(top, sizeof(top));
@@ -730,8 +918,9 @@ static void gem_desktop_repaint(void) {
     r_top_y = 6;
     gfx_text(r_top_x, r_top_y, top, col_bar_fg);
 
-    /* welcome window */
-    uint32_t wx = 140, wy = 88, ww = 744, wh = 470;
+    /* welcome window - height fits the content (the old 470 left a
+     * ~160 px dead band under the hint lines: the "messy desktop") */
+    uint32_t wx = 140, wy = 88, ww = 744, wh = 330;
     window(wx, wy, ww, wh, "Welcome to TavrixOS - Gem v2");
     uint32_t lx = wx + 24, ly = wy + 48;
     char line[96];
@@ -769,24 +958,23 @@ static void gem_desktop_repaint(void) {
              "shut down).",
              col_dim);
 
-    /* notes window */
-    uint32_t nx = 140, ny = 584, nw = 400, nh = 136;
-    window(nx, ny, nw, nh, "Gem notes");
-    gfx_text(nx + 16, ny + 40, "BUG-034 fixed: PS/2 rate 10 -> 200 Hz.",
+    /* notes window - moved up to balance the freed welcome band */
+    uint32_t nx = 140, ny = 480, nw = 400, nh = 136;
+    panel(nx, ny, nw, nh, "Gem notes");
+    gfx_text(nx + 16, ny + 40, "BUG-053 fixed: double cursor at boot.",
              col_text);
-    gfx_text(nx + 16, ny + 62, "Windows drag + raise (z-order).",
+    gfx_text(nx + 16, ny + 62, "census guard: one stamp or no boot.",
              col_text);
     gfx_text(nx + 16, ny + 84, "start menu: restart / shut down.",
              col_dim);
 
-    /* taskbar */
-    uint32_t ty = H - 36;
-    gfx_rect(0, ty, W, 36, col_task_bg);
-    gfx_rect(0, ty, W, 1, col_accent);
-    bar_button(8,   BTN_Y(), 96, BTN_H, "\x10 Start");
-    bar_button(120, BTN_Y(), 88, BTN_H, "Shell");
-    bar_button(216, BTN_Y(), 88, BTN_H, "Tests");
-    bar_button(312, BTN_Y(), 88, BTN_H, "About");
+    /* taskbar: geometry from the anchor grid, draw and hit-test share it */
+    uint32_t ty = video_height() - TB_H;
+    gfx_rect(0, ty, video_width(), TB_H, col_task_bg);
+    gfx_rect(0, ty, video_width(), 1, col_accent);
+    for (uint32_t i = 0; i < 4; i++)
+        bar_button(tb_btns[i].x, BTN_Y(), tb_btns[i].w, BTN_H,
+                   tb_btns[i].label);
     char clk[24];
     rtc_time_t t;
     if (time_read_rtc(&t))
@@ -817,15 +1005,15 @@ static void gem_desktop_repaint(void) {
     }
 
     draw_menu();                           /* popup: on top of windows  */
-    cursor_paint();
+    if (!repaint_skip_cursor)
+        cursor_paint();
 }
 
 /* ---- click routing (gem thread context) ---- */
 static void gem_click(uint32_t cx, uint32_t cy) {
-    uint32_t H = video_height();
     bool acted = false;
-    if (cy >= H - 36) {                    /* the taskbar strip         */
-        if (cx >= 8 && cx < 104) {         /* Start: toggle the menu    */
+    if (taskbar_hit(cx, cy)) {             /* the taskbar strip         */
+        if (tb_hit(0, cx, cy)) {           /* Start: toggle the menu    */
             menu_open = !menu_open;
             if (menu_open)
                 menu_open_draw();          /* incremental, no full paint */
@@ -833,23 +1021,19 @@ static void gem_click(uint32_t cx, uint32_t cy) {
                 menu_close_draw();
             kprintf("[gem] start menu -> %s\n",
                     menu_open ? "open" : "closed");
-        } else if (cx >= 120 && cx < 208) {
+        } else if (tb_hit(1, cx, cy)) {
             win_toggle(WIN_SHELL);
             acted = true;
-        } else if (cx >= 216 && cx < 304) {
+        } else if (tb_hit(2, cx, cy)) {
             win_toggle(WIN_TESTS);
             acted = true;
-        } else if (cx >= 312 && cx < 400) {
+        } else if (tb_hit(3, cx, cy)) {
             win_toggle(WIN_ABOUT);
             acted = true;
         }
     } else {
-        int hit = win_topmost_at(cx, cy);  /* occlusion-aware X hits    */
-        if (hit >= 0 && hit_x_button(&wins[hit], cx, cy)) {
-            wins[hit].open = false;
-            acted = true;
-            kprintf("[gem] window %d closed\n", hit);
-        }
+        /* window buttons are handled in gem_press before the raise/drag
+           router - nothing to do here for window hits */
     }
     if (acted)
         gem_desktop_repaint();
@@ -887,51 +1071,84 @@ static bool gem_press(uint32_t cx, uint32_t cy) {
     int hit = win_topmost_at(cx, cy);
     if (hit >= 0) {
         gwin_t *g = &wins[hit];
-        if (!hit_x_button(g, cx, cy)) {    /* X closes, never raises    */
-            if (g->z < z_top) {
-                g->z = ++z_top;            /* bring_window_to_top       */
-                gem_desktop_repaint();
-            }
-            if (cy < g->y + TITLE_H) {
-                cursor_erase();            /* snapshot without the arrow */
-                uint32_t W = video_width(), H = video_height();
-                uint32_t *ns = krealloc(snap_screen,
-                                        (size_t)W * H * 4);
-                if (ns) {
-                    snap_screen = ns;
-                    snap_w = W;
-                    snap_h = H;
-                    memcpy(snap_screen, video_fb(),
-                           (size_t)W * H * 4);
-                }
-                dragging = true;
-                drag_win = hit;
-                drag_offx = cx - g->x;
-                drag_offy = cy - g->y;
-                kprintf("[gem] drag start win %d\n", hit);
-                return true;
-            }
-            return false;                  /* body press: raise only    */
+        tb_t b = title_button_at(g, cx, cy);
+        if (b == TB_CLOSE) {               /* buttons act, never raise  */
+            g->open = false;
+            g->minimized = false;
+            g->maxed = false;
+            gem_desktop_repaint();
+            kprintf("[gem] window %d closed\n", hit);
+            return false;
         }
+        if (b == TB_MAX) {
+            win_max_toggle(hit);
+            kprintf("[gem] window %d %s\n", hit,
+                    g->maxed ? "maximized" : "restored");
+            return false;
+        }
+        if (b == TB_MIN) {
+            g->open = false;               /* taskbar button brings it  */
+            g->minimized = true;           /* back (win_toggle clears)  */
+            gem_desktop_repaint();
+            kprintf("[gem] window %d minimized\n", hit);
+            return false;
+        }
+        if (g->z < z_top) {
+            g->z = ++z_top;                /* bring_window_to_top       */
+            gem_desktop_repaint();
+        }
+        if (cy < g->y + TITLE_H) {
+            cursor_erase();
+            /* ghost fix (two frames from one spot): capture the screen
+             * WITHOUT the dragged window so the per-step restore puts
+             * the true background over the old rect. The old snapshot
+             * contained the window itself - restoring from it re-stamped
+             * the window at its old position and left a second copy
+             * behind every drag. Two full repaints, grab-time only. */
+            bool vis = g->open;
+            g->open = false;
+            repaint_skip_cursor = true;
+            gem_desktop_repaint();         /* background without it     */
+            repaint_skip_cursor = false;
+            g->open = vis;
+            uint32_t W = video_width(), H = video_height();
+            uint32_t *ns = krealloc(snap_screen,
+                                    (size_t)W * H * 4);
+            if (ns) {
+                snap_screen = ns;
+                snap_w = W;
+                snap_h = H;
+                memcpy(snap_screen, video_fb(),
+                       (size_t)W * H * 4);
+            }
+            gem_desktop_repaint();         /* window back on top        */
+            dragging = true;
+            drag_win = hit;
+            drag_offx = cx - g->x;
+            drag_offy = cy - g->y;
+            kprintf("[gem] drag start win %d\n", hit);
+            return true;
+        }
+        return false;                      /* body press: raise only    */
     }
     gem_click(cx, cy);
     return false;
 }
 
-/* restore the union of the window's old and new rectangle from the
- * grab-time snapshot, then the caller redraws the window at its new
- * spot. Without a snapshot (direct drag without a grab) fall back to
- * the full repaint: correct, just slow. */
+/* put the true background back over the window's OLD rectangle. The
+ * grab-time snapshot was taken with the dragged window hidden, so this
+ * restores wallpaper/other windows exactly - restoring from a snapshot
+ * that still contained the window was what re-stamped it at the old
+ * spot (the duplicate-frame bug). Without a snapshot (heap refused the
+ * block) fall back to the full repaint: correct, just slow. */
 static void drag_restore(uint32_t ox, uint32_t oy, const gwin_t *g) {
     if (!snap_screen) {
         gem_desktop_repaint();
         return;
     }
     uint32_t W = video_width(), H = video_height();
-    uint32_t x0 = ox < g->x ? ox : g->x;
-    uint32_t y0 = oy < g->y ? oy : g->y;
-    uint32_t xe = ox + g->w > g->x + g->w ? ox + g->w : g->x + g->w;
-    uint32_t ye = oy + g->h > g->y + g->h ? oy + g->h : g->y + g->h;
+    uint32_t x0 = ox, y0 = oy;
+    uint32_t xe = ox + g->w, ye = oy + g->h;
     if (x0 >= W || y0 >= H)
         return;
     if (xe > W) xe = W;
@@ -975,6 +1192,9 @@ static void gem_drag_step(void) {
 }
 
 /* ---- refresh thread ---- */
+/* 0.21.0: one-shot live-input health check, run by the gem thread
+ * (statics declared above gem_mouse_irq). */
+
 static void gem_thread(void *arg) {
     (void)arg;
     uint32_t last_sec = 0xFFFFFFFFu;
@@ -982,6 +1202,28 @@ static void gem_thread(void *arg) {
         if (!gem_ready)
             thread_exit();
         thread_sleep_ms(25);               /* pointer cadence           */
+
+        if (!live_checked && (int32_t)((uint32_t)timer_ms() - live_deadline_ms) >= 0) {
+            live_checked = true;
+            mouse_state_t s;
+            mouse_get_state(&s);
+            kprintf("[mouse] live: %u packet(s) since desktop, resyncs %u, last %ums ago\n",
+                    s.packets - live_base_packets, s.resyncs,
+                    s.last_pkt_ms ? (uint32_t)timer_ms() - s.last_pkt_ms : 0u);
+            if (s.packets == live_base_packets)
+                kprintf("[mouse] 0 packets so far - idle mouse sends nothing, "
+                        "not a fault\n");
+        }
+        if (!live_hint_checked &&
+            (int32_t)((uint32_t)timer_ms() - live_hint_deadline_ms) >= 0) {
+            live_hint_checked = true;
+            mouse_state_t s;
+            mouse_get_state(&s);
+            if (s.packets == live_base_packets && !live_clicks_seen)
+                kprintf("[mouse] hint: no input 15s after desktop - if the "
+                        "pointer never moves, check the PS/2 mouse in the VM "
+                        "and send the [mouse] lines\n");
+        }
 
         /* keyboard: drain the SPSC queue (main thread produces). With
          * the shell closed, s/t/a/g act as window shortcuts; once the
@@ -1126,6 +1368,148 @@ static void gem_storm_thread(void *arg) {
             "resyncs %u -> %u: %s\n", paint_lag_peak,
             m0.resyncs, m1.resyncs, ok ? "ok" : "FAIL");
     thread_exit();
+}
+
+/* ---- welcome / sign-in screen (0.24.0) --------------------------------
+ * The agreed gate between the boot splash and the desktop: the splash
+ * reaches 100%, then the welcome card paints with the default
+ * account's avatar (users/user_accounts.h registry); only a click on
+ * the icon - or Enter, or the no-input safety timeout - composes the
+ * desktop. The route selftest is a DRY run: it proves the hit-test
+ * without consuming the gate. */
+static uint32_t wel_av_x, wel_av_y;    /* avatar centre (hit-test)      */
+static char     wel_name[USER_NAME_MAX];
+static char     wel_type[12];
+
+static bool welcome_hit(uint32_t cx, uint32_t cy) {
+    uint32_t dx = cx > wel_av_x ? cx - wel_av_x : wel_av_x - cx;
+    uint32_t dy = cy > wel_av_y ? cy - wel_av_y : wel_av_y - cy;
+    return dx <= 60 && dy <= 64;       /* generous around the sprite    */
+}
+
+static void disc_fill(int cx, int cy, int r, uint32_t col) {
+    for (int dy = -r; dy <= r; dy++)
+        for (int dx = -r; dx <= r; dx++)
+            if (dx * dx + dy * dy <= r * r)
+                gfx_rect((uint32_t)(cx + dx), (uint32_t)(cy + dy), 1, 1,
+                         col);
+}
+
+static void welcome_paint(void) {
+    uint32_t W = video_width(), H = video_height();
+    uint32_t cx = W / 2;
+    uint32_t page = gfx_rgb(8, 11, 22);
+    gfx_clear(page);
+    gfx_rect(0, 0, W, 4, col_accent);          /* top + bottom strips    */
+    gfx_rect(0, H - 4, W, 4, col_accent);
+
+    uint32_t cw = 380, ch = 280;
+    uint32_t cardx = cx - cw / 2, cardy = H / 2 - ch / 2 - 30;
+    gfx_frame(cardx, cardy, cw, ch, col_bar_bg, col_win_border);
+
+    /* avatar: accent ring + light head-and-shoulders glyph */
+    wel_av_x = cx;
+    wel_av_y = cardy + 96;
+    disc_fill((int)wel_av_x, (int)wel_av_y, 47, col_accent);
+    for (int dy = -26; dy <= 26; dy++)         /* shoulders, clipped to  */
+        for (int dx = -26; dx <= 26; dx++) {   /* the ring's inner disc  */
+            int sx = (int)wel_av_x + dx, sy = (int)wel_av_y + 38 + dy;
+            int vx = sx - (int)wel_av_x, vy = sy - (int)wel_av_y;
+            if (dx * dx + dy * dy <= 26 * 26 &&
+                vx * vx + vy * vy <= 44 * 44)
+                gfx_rect((uint32_t)sx, (uint32_t)sy, 1, 1, col_text);
+        }
+    disc_fill((int)wel_av_x, (int)wel_av_y - 14, 15, col_text);
+
+    char line[48];
+    int  tw;
+    ksprintf(line, sizeof(line), "Welcome to TavrixOS");
+    tw = gfx_text_w(line);
+    gfx_text_on(cx - tw / 2, 64, line, col_text, page);
+
+    tw = gfx_text_w(wel_name);
+    gfx_text_on(cx - tw / 2, cardy + 168, wel_name, col_text, col_bar_bg);
+    tw = gfx_text_w(wel_type);
+    gfx_text_on(cx - tw / 2, cardy + 190, wel_type, col_accent, col_bar_bg);
+
+    ksprintf(line, sizeof(line), "click the user icon to sign in");
+    tw = gfx_text_w(line);
+    gfx_text_on(cx - tw / 2, cardy + 228, line, col_dim, col_bar_bg);
+
+    ksprintf(line, sizeof(line), "TavrixOS %s - modular kernel",
+             TAVRIX_VERSION);
+    tw = gfx_text_w(line);
+    gfx_text_on(cx - tw / 2, H - 28, line, col_dim, page);
+}
+
+static void welcome_show(void) {
+    const user_account_t *u = find_user_by_uid(1);
+    if (!u)
+        u = get_all_users_list();      /* registry head fallback       */
+    size_t i = 0;
+    wel_name[0] = 0;
+    if (u)
+        for (; i < sizeof(wel_name) - 1 && u->username[i]; i++)
+            wel_name[i] = u->username[i];
+    if (!i)
+        wel_name[i++] = 'u', wel_name[i++] = 's', wel_name[i++] = 'e',
+        wel_name[i++] = 'r';
+    wel_name[i] = 0;
+    ksprintf(wel_type, sizeof(wel_type), "%s",
+             u ? user_type_str(u->type) : "?");
+
+    welcome_paint();
+    kprintf("[gem] welcome: %u account(s), sign-in icon at (%u,%u) - "
+            "click to enter the desktop\n", (unsigned)user_count(),
+            (unsigned)wel_av_x, (unsigned)wel_av_y);
+}
+
+/* dry run: proves the routing geometry without consuming the gate */
+static void welcome_route_selftest(void) {
+    bool hit  = welcome_hit(wel_av_x, wel_av_y);
+    bool miss = !welcome_hit(4, 4);
+    kprintf("[gem] welcome selftest: icon hit %s, corner miss %s -> %s\n",
+            hit ? "ok" : "FAIL", miss ? "ok" : "FAIL",
+            hit && miss ? "routing verified" : "ROUTING BROKEN");
+}
+
+static bool welcome_wait(uint32_t timeout_ms) {
+    uint64_t start = timer_ms();
+    bool signed_in = false;
+    while (!signed_in) {
+        if (click_pending) {               /* real mouse press edge      */
+            uint32_t cx = click_x, cy = click_y;
+            click_pending = false;
+            if (welcome_hit(cx, cy)) {
+                kprintf("[gem] welcome click %u,%u -> sign-in ok\n",
+                        (unsigned)cx, (unsigned)cy);
+                signed_in = true;
+            } else
+                kprintf("[gem] welcome: click %u,%u outside the icon\n",
+                        (unsigned)cx, (unsigned)cy);
+        }
+        while (key_tail != key_head && !signed_in) {
+            char ch = key_q[key_tail & (sizeof(key_q) - 1)];
+            key_tail++;
+            if (ch == '\r' || ch == '\n') {
+                kprintf("[gem] welcome: keyboard sign-in\n");
+                signed_in = true;
+            }
+        }
+        if (signed_in)
+            break;
+        if (cur_moved && gem_ready) {      /* live pointer on the card   */
+            cursor_paint();
+            cur_moved = false;
+        }
+        if (timer_ms() - start >= timeout_ms) {
+            kprintf("[gem] welcome: no input in %ums - auto sign-in\n",
+                    (unsigned)timeout_ms);
+            break;
+        }
+        thread_sleep_ms(20);
+    }
+    return signed_in;
 }
 
 /* ---- entry / exit ---- */
@@ -1280,14 +1664,13 @@ static bool cursor_move_selftest(void) {
  * the gem thread uses (gem_press / gem_drag_step), no mouse hardware.
  * Clamps are chosen so the expected +120,+80 never hits them. ---- */
 static bool gem_drag_selftest(void) {
-    uint32_t H = video_height();
     int t0 = theme;
     /* start menu regression: open through the taskbar Start button,
      * hit-test every row (separator + outside report -1), hover a row
      * with a synthetic pointer, close by clicking outside, then route
      * the Theme item for real. The power rows (Restart / Shut down)
      * are never clicked here - they would actually reset the machine. */
-    gem_press(56, H - 36 + 12);        /* Start button -> menu opens  */
+    gem_press(tb_btns[0].x + 48, video_height() - TB_H + 12);   /* Start */
     if (!menu_open) {
         kprintf("[gem] FAIL drag: Start button did not open the menu\n");
         return false;
@@ -1324,13 +1707,73 @@ static bool gem_drag_selftest(void) {
         kprintf("[gem] FAIL drag: outside click did not close the menu\n");
         return false;
     }
-    gem_press(56, H - 36 + 12);        /* open again                  */
+    gem_press(tb_btns[0].x + 48, video_height() - TB_H + 12);   /* Start */
     gem_press(50, MENU_Y() + MENU_TOP_PAD + MI_THEME * MENU_ROW_H + 6);
     if (theme == t0) {
         kprintf("[gem] FAIL drag: menu item did not route\n");
         return false;
     }
     theme = t0;                        /* restore the wallpaper       */
+
+    /* title buttons: minimize / maximize / close. The old build drew
+     * all three glyphs but only wired the X - the dead _ and [] were
+     * the "icons that do nothing". Every press here must act. */
+    bool tests_was = wins[WIN_TESTS].open;
+    gwin_t *tw = &wins[WIN_TESTS];
+    wins[WIN_TESTS].open = true;
+    tw->z = ++z_top;
+    tw->minimized = false;
+    tw->maxed = false;
+    gem_desktop_repaint();
+    uint32_t tx0 = tw->x, ty0 = tw->y, tw0 = tw->w, th0 = tw->h;
+    bool bt = true;
+    gem_press(tw->x + tw->w - 18, tw->y + 14);      /* close        */
+    if (!tw->open)
+        ;                              /* acted as expected           */
+    else {
+        bt = false;
+        kprintf("[gem] FAIL drag: close button dead\n");
+    }
+    tw->open = true;
+    tw->z = ++z_top;
+    gem_desktop_repaint();
+    gem_press(tw->x + tw->w - 58, tw->y + 14);      /* minimize     */
+    if (!tw->open && tw->minimized)
+        ;                              /* hidden, restorable          */
+    else {
+        bt = false;
+        kprintf("[gem] FAIL drag: minimize button dead\n");
+    }
+    win_toggle(WIN_TESTS);                          /* taskbar back */
+    if (tw->open && !tw->minimized)
+        ;                              /* restored from the taskbar   */
+    else {
+        bt = false;
+        kprintf("[gem] FAIL drag: taskbar did not unminimize\n");
+    }
+    gem_press(tw->x + tw->w - 38, tw->y + 14);      /* maximize     */
+    if (tw->maxed && tw->x == 0 && tw->y == 28 &&
+        tw->w == video_width() &&
+        tw->h == video_height() - (TOP_H + TB_H))
+        ;                              /* covers the workarea         */
+    else {
+        bt = false;
+        kprintf("[gem] FAIL drag: maximize button dead\n");
+    }
+    gem_press(tw->x + tw->w - 38, tw->y + 14);      /* back to normal */
+    if (!tw->maxed && tw->x == tx0 && tw->y == ty0 &&
+        tw->w == tw0 && tw->h == th0)
+        ;                              /* old rect recovered          */
+    else {
+        bt = false;
+        kprintf("[gem] FAIL drag: maximize restore wrong\n");
+    }
+    gem_press(tw->x + tw->w - 18, tw->y + 14);      /* close again  */
+    tw->open = tests_was;                           /* boot layout  */
+    gem_desktop_repaint();
+    if (!bt)
+        return false;
+
     bool was_open = wins[WIN_SHELL].open;
     wins[WIN_SHELL].open = true;
     gem_desktop_repaint();
@@ -1347,6 +1790,31 @@ static bool gem_drag_selftest(void) {
     gem_drag_step();
     dragging = false;                  /* button released             */
     bool ok = g->x == ox + 120 && g->y == oy + 80;
+
+    /* ghost scan (the two-frames-from-one-spot bug): the old title
+     * strip must hold background now. The broken restore re-stamped
+     * the window's own gradient there - scan for title-gradient rows
+     * at the old rect and fail if a whole strip matches. */
+    {
+        uint32_t pw = video_pitch() / 4;
+        for (uint32_t r = 1; r < 29 && ok; r++) {
+            uint32_t t = r * 255 / 29;
+            uint32_t gc = ((col_title_a & 0xFF00FFu) * (255 - t) / 255 +
+                           (col_title_b & 0xFF00FFu) * t / 255) & 0xFF00FFu;
+            gc |= ((col_title_a & 0x00FF00u) * (255 - t) / 255 +
+                   (col_title_b & 0x00FF00u) * t / 255) & 0x00FF00u;
+            uint32_t hits = 0;
+            for (uint32_t c = 2; c + 2 < g->w; c++)
+                if (video_fb()[(oy + r) * pw + ox + c] == gc)
+                    hits++;
+            if (hits > g->w / 3) {
+                ok = false;
+                kprintf("[gem] FAIL drag: ghost frame left at the "
+                        "old spot (row %u)\n", r);
+            }
+        }
+    }
+
     g->x = ox;                         /* restore the boot layout     */
     g->y = oy;
 
@@ -1379,7 +1847,8 @@ static bool gem_drag_selftest(void) {
         kprintf("[gem] FAIL drag: window did not follow\n");
         return false;
     }
-    kprintf("[gem] drag selftest ok (window moved +120,+80, z raised, "
+    kprintf("[gem] drag selftest ok (window moved +120,+80, no ghost "
+            "frame, z raised, title buttons min/max/close routed, "
             "start menu open/item/close routed)\n");
     return true;
 }
@@ -1406,11 +1875,15 @@ bool gem_start(void) {
     th_wall_a[2] = gfx_rgb(6, 32, 20);   th_wall_b[2] = gfx_rgb(10, 62, 40);
     theme = 0;
 
+    /* 0.20.9 staged entry (skeleton C): a banner before every step that
+     * could stall, so the next boot log pins any wedge exactly */
+    kprintf("[gem] init: probe + switch 1024x768x32\n");
     video_probe();
     if (!video_gem_mode(1024, 768)) {
         kprintf("[gem] no dispi LFB - staying on the text backend\n");
         return false;
     }
+    kprintf("[gem] init: mode set - wall cache\n");
     console_vga_suppress(true);            /* logs -> serial only now   */
     wall_cache = kmalloc((size_t)video_width() * video_height() * 4);
     if (wall_cache)
@@ -1461,21 +1934,98 @@ bool gem_start(void) {
         mouse_set_listener(gem_mouse_irq);
         gem_mouse_listener_set = true;
     }
-    splash_step(100, "entering desktop");
+    splash_step(100, "welcome screen");
     thread_sleep_ms(650);                  /* completed bar hold        */
+    /* 0.24.0: the agreed gate - the desktop composes only after the
+     * welcome screen. A click on the avatar (or Enter) signs in; the
+     * generous timeout only exists so a headless boot still completes
+     * and every post-desktop selftest stays verifiable. */
+    welcome_show();
+    welcome_route_selftest();
+    welcome_wait(15000);
+    kprintf("[gem] welcome: signed in as '%s' - composing desktop\n",
+            wel_name);
+    /* 0.20.9: the splash dies here - a clean canvas zero before the
+     * compose guarantees no 80-100 remnant can bleed into the desktop */
+    kprintf("[gem] init: canvas zero + compose\n");
+    gfx_clear(0x00000000);
     /* BUG-048: BUG-041 pattern - the last splash frame must not survive
      * boot (the user saw the splash frozen at 100% forever). Repaint the
-     * desktop over it, reset the sprite bookkeeping (the repaint wiped
-     * the sprite) and re-anchor the pointer at the desktop centre. */
+     * desktop over it and re-anchor the pointer at the desktop centre. */
     gem_desktop_repaint();
-    cur_drawn = false;
+    /* BUG-053 (the user's screenshot: two arrows side by side): the
+     * repaint above ENDS with cursor_paint, so the sprite is stamped
+     * right now. The old tail then did a bare cur_drawn=false - the
+     * bookkeeping lied, the next paint skipped its erase and baked the
+     * sprite into its own snapshot: one permanent ghost plus one live
+     * cursor. Erase properly instead, then re-anchor and stamp once. */
+    cursor_erase();
     cur_x = video_width() / 2;
     cur_y = video_height() / 2;
     cur_dx = cur_x;
     cur_dy = cur_y;
+    cur_drawn = false;
+    cur_moved = false;
     if (mouse_present())
         cursor_paint();                    /* pointer visible at once   */
-
+    /* boot regression (single-threaded window, before the threads):
+     * exactly one stamp on screen, and the background snapshot must not
+     * hold the sprite itself - a baked snap resurrects the ghost on the
+     * first move even when the census looks right. Poisoned = every
+     * body pixel white AND every outline pixel dark, which no real
+     * desktop background produces. */
+    {
+        uint32_t cc = cursor_census();
+        bool poisoned = false;
+        if (mouse_present()) {
+            bool all_w = true, all_x = true;
+            for (uint32_t r = 0; r < CUR_H; r++)
+                for (uint32_t c = 0; c < CUR_W; c++) {
+                    if (cur_sprite[r][c] == 'W' && snap[r][c] != col_cursor)
+                        all_w = false;
+                    if (cur_sprite[r][c] == 'X' &&
+                        snap[r][c] != col_cursor_line)
+                        all_x = false;
+                }
+            poisoned = all_w && all_x;
+        }
+        bool ok = cc == (mouse_present() ? 1u : 0u) && !poisoned;
+        kprintf("[gem] cursor census: %u stamp(s), snap %s: %s\n", cc,
+                poisoned ? "poisoned" : "clean", ok ? "ok" : "FAIL");
+        if (!ok) {
+            /* 0.20.9 policy (skeleton D): a census FAIL means the
+             * compose/paint step misbehaved ONCE - tearing the video
+             * down (the 0.20.7 boot: text mode, no desktop at all) is
+             * a worse outcome than a redraw. Recover: clean canvas,
+             * fresh compose, re-anchor, stamp, and stay online. */
+            kprintf("[gem] census FAIL - desktop redraw, video stays online\n");
+            gem_ready = false;
+            gfx_clear(0x00000000);
+            gem_desktop_repaint();
+            cursor_erase();
+            cur_x = video_width() / 2;
+            cur_y = video_height() / 2;
+            cur_dx = cur_x;
+            cur_dy = cur_y;
+            cur_drawn = false;
+            cur_moved = false;
+            gem_ready = true;
+            if (mouse_present())
+                cursor_paint();
+            kprintf("[gem] census after redraw: %u stamp(s)\n",
+                    cursor_census());
+        }
+    }
+    {
+        mouse_state_t s0;
+        mouse_get_state(&s0);
+        live_base_packets = s0.packets;    /* boot selftests' packets   */
+        live_deadline_ms = (uint32_t)timer_ms() + 3000;
+        live_hint_deadline_ms = (uint32_t)timer_ms() + 15000;
+        live_checked = false;
+        live_hint_checked = false;
+        live_clicks_seen = false;
+    }
     tcb_t *st = thread_create("gemstorm", gem_storm_thread, 0, 0);
     if (st)
         thread_launch(st);

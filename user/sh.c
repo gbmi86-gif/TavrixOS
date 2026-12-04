@@ -19,6 +19,8 @@
 #define SYS_CLOSE  6
 #define SYS_FS_FORMAT 13
 #define SYS_PARTCTL   14
+#define SYS_FS_TRASH  15            /* op 1 trash / 2 restore / 3 purge */
+#define SYS_FS_TRASH_LIST 16        /* rdi=buf rsi=cap -> count         */
 
 static long sys3(long n, long a, long b, long c) {
     long r;
@@ -317,7 +319,30 @@ __attribute__((section(".text.first"))) void _start(void) {
         if (*cmd == 0) {
             /* empty line */
         } else if (scmp(cmd, "help") == 0) {
-            say("commands: help echo write cat uptime format parts disks part probe\n");
+            say("commands: help echo write cat uptime format parts disks part probe trash\n");
+        } else if (scmp(cmd, "trash") == 0) {
+            /* 0.25.0 trash bin: ls / rm <file> / restore <name> / purge */
+            char *sub = tok(&arg);
+            if (scmp(sub, "ls") == 0) {
+                char b[512];
+                long n = sys3(SYS_FS_TRASH_LIST, (long)b, sizeof(b), 0);
+                if (n <= 0)
+                    say("trash: empty\n");
+                else
+                    say(b);
+            } else if (scmp(sub, "rm") == 0 && *arg) {
+                say(sys3(SYS_FS_TRASH, 1, (long)arg, 0) == 0
+                    ? "trash: moved\n" : "trash: failed\n");
+            } else if (scmp(sub, "restore") == 0 && *arg) {
+                say(sys3(SYS_FS_TRASH, 2, (long)arg, 0) == 0
+                    ? "trash: restored\n" : "trash: failed\n");
+            } else if (scmp(sub, "purge") == 0) {
+                say(sys3(SYS_FS_TRASH, 3, 0, 0) == 0
+                    ? "trash: purged\n" : "trash: failed\n");
+            } else {
+                say("usage: trash ls | trash rm <file> | "
+                    "trash restore <name> | trash purge\n");
+            }
         } else if (scmp(cmd, "echo") == 0) {
             say(arg); say("\n");
         } else if (scmp(cmd, "write") == 0) {

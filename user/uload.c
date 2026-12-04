@@ -14,6 +14,8 @@
 #include "uload.h"
 #include "../fs/ata.h"
 #include "../fs/tdf.h"
+#include "../crypto/ed25519.h"
+#include "../crypto/tfsec.h"
 #include "../memory/pmm.h"
 #include "../memory/vmm.h"
 #include "../memory/page.h"
@@ -54,6 +56,80 @@ typedef struct __attribute__((packed)) {
 static uint8_t img[ULOAD_SECTORS * 512];
 static bool img_loaded;
 
+/* ---- 0.22.0 security path, instalment 2: USERARC ed25519 gate ----
+ * The last sector of the USERARC reservation carries a sig record
+ * (scripts/sign_userarc.py, stamped by mkimage.py):
+ *   0:4 magic "TVSG" | 4 ver u32 | 8 archive_len u32 | 12 sig_len u32
+ *   16 sig[64] over the first 32768 archive bytes | 80 pub[32]
+ *   508 crc32(record[:508])
+ * Trust anchor: the pubkey below is baked in - a record carrying a
+ * DIFFERENT pubkey is refused, so a forged image cannot self-sign.
+ * Present + bad record  -> ring-3 exec REFUSED (tamper detection).
+ * No record at all      -> legacy image: allowed, loud [sec] warning. */
+#define SIG_RESERVE_SECTORS 4095u      /* last sector of 0x1000 reservation */
+#define TFSC_RESERVE_SECTORS 4080u     /* 0.25.0: 8-sector TFSC window      */
+#define SIG_MAGIC_TVSG      0x47535654u /* "TVSG" little-endian            */
+
+static const uint8_t trusted_pub[32] = {
+    0xca, 0x8a, 0x5a, 0x99, 0x8c, 0xac, 0xe1, 0xa3,
+    0xa8, 0xbc, 0xf4, 0x5c, 0xf1, 0xb0, 0x81, 0x12,
+    0x16, 0x63, 0xd2, 0xd4, 0xd3, 0x15, 0xe4, 0x6a,
+    0x37, 0x7c, 0x91, 0xa7, 0x86, 0xf1, 0xe0, 0x84,
+};
+
+static uint8_t sig_rec[512];
+static bool sig_present, sig_ok;
+
+/* pure check (selftest-callable): anchor compare + ed25519 verify */
+static bool sig_check(const uint8_t *msg, uint32_t len,
+                      const uint8_t *sig, const uint8_t *pub) {
+    if (memcmp(pub, trusted_pub, 32) != 0)
+        return false;                  /* pubkey is not our anchor     */
+    return ed25519_verify(pub, msg, len, sig);
+}
+
+bool uload_sig_selftest(bool tamper) {
+    if (!uload_available() || !sig_present)
+        return false;
+    static uint8_t tmp[ULOAD_SECTORS * 512];
+    memcpy(tmp, img, sizeof(tmp));
+    if (tamper)
+        tmp[512] ^= 0x40;              /* flip one directory byte      */
+    bool ok = sig_check(tmp, ULOAD_SECTORS * 512, sig_rec + 16,
+                        sig_rec + 80);
+    return tamper ? !ok : ok;
+}
+
+/* ---- 0.25.0 security instalment 3: per-binary TFSC gate ----
+ * The whole-archive TVSG record refuses ANY tampered archive, but it
+ * cannot say WHICH binary went bad. The TFSC table (8 sectors at
+ * USERARC LBA 4080, stamped by sign_userarc.stamp_tfsc_bytes) carries
+ * one ed25519 signature per program over its exact payload bytes, so
+ * the loader refuses a single binary on its own signature and the log
+ * names it. Absent table = pre-0.25 image: legacy allowed, loud note. */
+static uint8_t tfsc_buf[TFSEC_TABLE_SECT * 512];
+static bool    tfsc_present;
+
+bool uload_tfsec_selftest(bool tamper) {
+    if (!uload_available() || !tfsc_present || !tfsec_count())
+        return false;
+    static uint8_t tmp[ULOAD_SECTORS * 512];
+    memcpy(tmp, img, sizeof(tmp));
+    const tfsec_rec_t *r0 = tfsec_rec(0);
+    if (tamper)
+        tmp[r0->off] ^= 0x80;          /* flip one payload byte of #0
+                                           (off is a BYTE offset)       */
+    bool all_ok = true, r0_ok = true;
+    for (unsigned i = 0; i < tfsec_count(); i++) {
+        bool ok = tfsec_rec_ok(tfsec_rec(i), tmp, ULOAD_SECTORS * 512,
+                               trusted_pub);
+        all_ok = all_ok && ok;
+        if (i == 0)
+            r0_ok = ok;
+    }
+    return tamper ? !r0_ok : all_ok;
+}
+
 /* v2: the archive location comes from the TDF partition table when the
  * disk carries one; the 48 MiB constant is only the legacy fallback */
 static uint64_t user_img_lba(void) {
@@ -74,6 +150,44 @@ bool uload_available(void) {
     if (h->magic != ULOAD_MAGIC || h->version != ULOAD_VERSION ||
         h->count == 0 || h->count > ULOAD_MAX_PROGS)
         return false;
+
+    /* 0.22.0: verify the signature record BEFORE anything from this
+     * archive ever runs - the archive is cached (BUG-019), so this
+     * check runs exactly once per boot */
+    sig_present = sig_ok = false;
+    if (ata_read_sectors(user_img_lba() + SIG_RESERVE_SECTORS, 1,
+                         sig_rec) &&
+        *(uint32_t *)sig_rec == SIG_MAGIC_TVSG) {
+        sig_present = true;
+        uint32_t alen = *(uint32_t *)(sig_rec + 8);
+        uint32_t slen = *(uint32_t *)(sig_rec + 12);
+        sig_ok = alen == ULOAD_SECTORS * 512 && slen == 64 &&
+                 sig_check(img, alen, sig_rec + 16, sig_rec + 80);
+        kprintf("[sec] userarc: ed25519 record %s (%u B archive)\n",
+                sig_ok ? "OK" : "BAD", alen);
+        if (!sig_ok)
+            kprintf("[sec] userarc: signature mismatch - ring-3 exec "
+                    "REFUSED (tampered archive or wrong key)\n");
+    } else {
+        kprintf("[sec] userarc: no signature record (legacy image) - "
+                "exec allowed, re-run mkimage.py to sign\n");
+    }
+
+    /* 0.25.0: per-binary TFSC table - the archive gate stays, this one
+     * names the guilty binary on its own signature */
+    tfsc_present = false;
+    if (ata_read_sectors(user_img_lba() + TFSC_RESERVE_SECTORS,
+                         TFSEC_TABLE_SECT, tfsc_buf) &&
+        *(uint32_t *)tfsc_buf == TFSEC_MAGIC) {
+        tfsc_present = tfsec_init(tfsc_buf, sizeof(tfsc_buf),
+                                  img, ULOAD_SECTORS * 512, trusted_pub);
+        if (!tfsc_present)
+            kprintf("[tfsec] table present but malformed - ignoring "
+                    "(archive sig still gates)\n");
+    } else
+        kprintf("[tfsec] no per-binary table (pre-0.25 image) - archive "
+                "sig still gates\n");
+
     img_loaded = true;
     return true;
 }
@@ -82,6 +196,10 @@ bool uload_available(void) {
 static bool uload_spawn_at(uint32_t i) {
     if (!uload_available())
         return false;
+    if (sig_present && !sig_ok) {
+        kprintf("[sec] userarc: spawn %u refused - bad signature\n", i);
+        return false;                  /* tampered archive never runs  */
+    }
     uload_hdr_t *h = (uload_hdr_t *)img;
     if (i >= h->count)
         return false;
@@ -94,6 +212,14 @@ static bool uload_spawn_at(uint32_t i) {
             return false;
         uint32_t mem = e->memsz > e->size ? e->memsz : e->size;
         e->name[15] = 0;                  /* bounded print */
+
+        /* 0.25.0: per-binary gate - the TFSC record for THIS program
+         * must verify against its own payload bytes */
+        if (tfsc_present && !tfsec_binary_ok(e->name)) {
+            kprintf("[tfsec] '%s' REFUSED - binary signature mismatch\n",
+                    e->name);
+            return false;
+        }
 
         /* every ring-3 program now runs in a PRIVATE address space:
          * process_create_user hands out an empty-user PML4 and we map

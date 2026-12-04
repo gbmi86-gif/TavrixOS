@@ -174,9 +174,19 @@ static void charge(tcb_t *t, uint64_t delta_ticks) {
     if (!t || !delta_ticks)
         return;
     t->cpu_time += delta_ticks;
-    /* ceiling division: a heavier-than-base weight would otherwise round
-     * to zero and its thread would never yield the CPU again */
-    t->vruntime += (delta_ticks * SCHED_BASE_WEIGHT + t->weight - 1) / t->weight;
+    /* BUG-070: the per-tick CEILING flattened every weight above the
+     * base - ceil(1024/3125) = 1 per tick for w=3125 exactly as for
+     * w=1024, so the heavy strand never pulled ahead in vruntime and
+     * the queue alternated it with the base strand: the fairness test
+     * measured 45%/43% for nice -5/0 (model 69%/22%) and the threads
+     * dump showed vruntime == cpu_time for both. The fraction now
+     * banks in vr_rem (units: 1024ths of a tick) and converts to whole
+     * ticks as soon as it can; a heavy weight still gains nothing on a
+     * single tick but is guaranteed to gain within a few, which is the
+     * old ceiling's job - without ever rounding the rate up to 1.0. */
+    uint64_t acc = delta_ticks * SCHED_BASE_WEIGHT + t->vr_rem;
+    t->vruntime += acc / t->weight;
+    t->vr_rem = (uint32_t)(acc % t->weight);
 }
 
 /* pick the most under-served task and switch to it. Never returns on
@@ -320,13 +330,35 @@ void sched_yield(void) {
     }
 }
 
+/* BUG-066 (0.20.9): the AP join must be GATED, not raced. main sits
+ * READY on the run queue from sched_start() while its live context is
+ * still on the BSP - its TCB context is the virgin thread_create
+ * trampoline over a kfree'd stack until the FIRST switch-out saves the
+ * boot context. An AP entering the pool before that block can pick
+ * main, jump into the trampoline over freed stack memory, and wedge
+ * holding rq_lock (switch_ctx runs with the lock held and only the
+ * adopter releases it) - every tick on every core then spins on the
+ * lock: total silence, no panic, heartbeats frozen mid-phase-2 - the
+ * user's three 0.20.8 boots. main now opens this gate itself after its
+ * first real block (tests_finish sleeps first), and the parked APs
+ * spin here with their tick IPIs still flowing until it does. */
+volatile int          sched_ap_release;      /* set once by main       */
+volatile unsigned int sched_ap_joined;       /* count of joined APs    */
+
+void sched_ap_release_open(void) {
+    __atomic_store_n(&sched_ap_release, 1, __ATOMIC_SEQ_CST);
+}
+
 /* a secondary core joins the fairness queue here (called via the smp hook);
  * the AP's park stack is abandoned - it has no TCB and is never resumed */
 void sched_ap_enter(void) {
+    while (!__atomic_load_n(&sched_ap_release, __ATOMIC_ACQUIRE))
+        cpu_relax();               /* gate: main has not blocked yet    */
     uint32_t cpu = cpu_idx();
     g_current[cpu] = 0;
     g_last_out[cpu] = 0;
     kprintf("[sched] cpu %u joined the scheduler\n", cpu);
+    __atomic_fetch_add(&sched_ap_joined, 1, __ATOMIC_SEQ_CST);
     /* BUG-030 companion: with per-AP TSS the AP adopts ring-3 tasks for
        real. schedule() may still return with nothing runnable - park
        instead of spinning hot or falling back into the caller's park
@@ -403,8 +435,32 @@ static void schedule_dead(void) {
            core in its own idle task (pinned, so it is always ours to
            take) instead of panicking. */
         next = idle_tcb[cpu];
-        if (!next || next == prev)
-            kernel_panic("scheduler: no runnable task at exit");
+        if (!next || next == prev) {
+            /* BUG-073 (open, intermittent): the dying task IS this
+             * core's idle TCB - some earlier switch left g_current
+             * pointing at the idle while a real task's context ran
+             * (seen twice on the dev host: "[user] idle exited" with
+             * a REAL exit code, then this panic; ~1 in 8 TCG boots).
+             * The probes (syscall_handler + the exit line + this one)
+             * pin the moment when it fires. Halting the whole machine
+             * for a core that can no longer schedule is the wrong
+             * trade: park THIS core with ticks flowing (the wake scan
+             * and the other core keep working) and let the run finish
+             * diagnosable instead of dead. */
+            kprintf("[sched] BUG-073: dying tid %u '%s' is the idle - "
+                    "parking cpu %u (probes armed)\n",
+                    (unsigned)prev->id, prev->name, (unsigned)cpu);
+            g_current[cpu] = next;
+            g_last_out[cpu] = 0;
+            next->state = THREAD_RUNNING;
+            sched_switch_as(next);
+            switch_ctx(&prev->ksp, next->ksp);   /* rq_lock held */
+            sched_finish_switch();
+            for (;;) {                   /* parked: ticks keep flowing */
+                sti();
+                hlt();
+            }
+        }
     }
     g_current[cpu] = next;
     g_last_out[cpu] = 0;            /* dead task: nothing to adopt */

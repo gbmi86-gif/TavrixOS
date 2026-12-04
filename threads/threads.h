@@ -26,6 +26,9 @@ typedef struct tcb {
     int32_t           nice;              /* -5..+5 -> weight 1024/1.25^n */
     uint32_t          weight;
     uint64_t          vruntime;          /* ns-equivalent service time   */
+    uint32_t          vr_rem;            /* BUG-070: banked fraction of
+                                             vruntime (1024ths of a tick)
+                                             so sub-tick weights carry    */
     uint64_t          cpu_time;          /* raw ticks served             */
     void            (*fn)(void *);
     void             *arg;

@@ -292,12 +292,22 @@ def main():
                           elf_memsz(os.path.join(base, f"user_{name}.elf"))))
     user_blob = build_user_blob(prog_bins)
     img = build_img(stage1, stage2, kernel, user_blob)
+    import sign_userarc                      # 0.22.0: ed25519 TVSG record
+    img = bytearray(img)
+    sign_userarc.stamp_bytes(img)
+    sign_userarc.stamp_tfsc_bytes(img)       # 0.25.0: per-binary TFSC table
+    img = bytes(img)
     with open(os.path.join(base, IMG_OUT), "wb") as f:
         f.write(img)
     print(f"wrote {IMG_OUT}: {len(img)} bytes "
-          f"(kernel {len(kernel)} bytes at 0x{KERNEL_BYTE_OFFSET:x})")
+          f"(kernel {len(kernel)} bytes at 0x{KERNEL_BYTE_OFFSET:x}, "
+          f"userarc signed ed25519 TVSG + TFSC)")
 
     iso = build_iso(stage1, stage2, kernel, user_blob)
+    iso = bytearray(iso)
+    sign_userarc.stamp_bytes(iso)
+    sign_userarc.stamp_tfsc_bytes(iso)
+    iso = bytes(iso)
     with open(os.path.join(base, ISO_OUT), "wb") as f:
         f.write(iso)
     print(f"wrote {ISO_OUT}: {len(iso)} bytes "

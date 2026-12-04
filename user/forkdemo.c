@@ -34,6 +34,17 @@ static void say(const char *s) {
     out(s, n);
 }
 
+/* BUG-072: one write() per line - the three-piece "forkdemo: pid N"
+ * print let a kernel line land between the pieces (the 0.22.0 log
+ * showed "fok: pid 6" torn by a spawn message); kernel console lines
+ * are atomic now, but pieces of ONE user line are only safe inside a
+ * single write() call */
+static long put(char *dst, long n, const char *s) {
+    while (*s)
+        dst[n++] = *s++;
+    return n;
+}
+
 static char buf[16];
 
 static void setbuf(const char *p) {
@@ -61,8 +72,11 @@ __attribute__((section(".text.first"))) void _start(void) {
     long pid = sys1(SYS_GETPID, 0);
     char d[12];
     num2dec(d, pid);
-    say("forkdemo: pid "); say(d);
-    say(" - stamping parent magic and forking\n");
+    char line[64];
+    long n = put(line, 0, "forkdemo: pid ");
+    n = put(line, n, d);
+    n = put(line, n, " - stamping parent magic and forking\n");
+    out(line, n);
 
     setbuf(parent_magic);
     long cpid = sys1(SYS_FORK, 0);

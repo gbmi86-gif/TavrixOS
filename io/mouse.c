@@ -138,6 +138,7 @@ void mouse_get_state(mouse_state_t *out) {
     out->buttons = ms.buttons;
     out->packets = ms.packets;
     out->resyncs = ms.resyncs;
+    out->last_pkt_ms = ms.last_pkt_ms;    /* 0.21.0: live-input health  */
 }
 
 void mouse_init(void) {
@@ -216,11 +217,14 @@ static void mouse_feed(uint8_t b) {
 /* called from io/interrupts.c:dispatch on IRQ12 (EOI already sent) */
 void mouse_irq_handler(void) {
     spin_lock(&dec_lock);
-    mouse_feed(inb(PS2_DATA));
-    /* BUG-037: drain queued AUX bytes in the same IRQ - when a thread
-     * hogs the cpus, packets pile up in the 8042 and one-byte-per-IRQ
-     * handling loses them (the pointer freezes, then jumps). AUX bit
-     * keeps keyboard bytes for IRQ1. */
+    /* BUG-067 (0.21.0): the old handler read 0x60 unconditionally
+     * first - when IRQ1 and IRQ12 are pending together (fast typing
+     * while moving the pointer) the mouse could steal a KEYBOARD byte:
+     * extended-key prefixes (0xE0) carry bit3 set, so they entered the
+     * packet builder as a fake byte0, desynced the stream (cursor jump,
+     * phantom buttons) and ate a real keypress. Ownership is decided
+     * PER BYTE by the AUX status bit - a non-AUX byte is left in the
+     * buffer for IRQ1, and every read is gated like the old drain. */
     for (int i = 0; i < 32; i++) {
         uint8_t st = inb(PS2_STATUS);
         if (!(st & ST_OUT_FULL) || !(st & ST_AUX_OUT))

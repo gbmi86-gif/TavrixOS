@@ -38,4 +38,15 @@ bool        store_list(const char *path, store_ent_t *out, unsigned max,
                        unsigned *n_out);
 uint32_t    store_used_bytes(void);
 
+/* ---- 0.25.0: trash bin ----
+ * store_trash moves a file into the "trash" directory (quarantine);
+ * store_restore puts it back at the root, store_trash_purge empties
+ * the bin for good. Directory paths are refused - files only. */
+bool        store_trash(const char *path);
+bool        store_restore(const char *name);
+bool        store_trash_list(store_ent_t *out, unsigned max,
+                             unsigned *n_out);
+bool        store_trash_purge(void);
+unsigned    store_trash_count(void);
+
 #endif /* TAVRIX_FS_STORE_H */

@@ -218,34 +218,22 @@ void console_putc(char c) {
  * on serial whenever a userland print raced a kernel one */
 static spinlock_t con_lock = SPINLOCK_INIT;
 
-/* BUG-063: kprintf also runs from IRQ context (the tick heartbeat in
- * timer_irq_handler). When the tick fired on a core whose interrupted
- * thread was INSIDE console_write/kprintf, the ISR spun forever on a
- * lock its own interrupted context still held: the byte loop never
- * resumed, the EOI never happened, and once the second core hit the
- * same lock the whole machine froze - seen live at t~7s with pingdemo
- * wedged mid-MAC ("52:" then "55:" out, "0a" never printed) and the
- * fddemo fork silently stopped. Track the owning CPU: same-CPU
- * re-entry (IRQ inside a held write) bypasses the lock and writes
- * raw - the holder is paused until the IRQ returns, so bytes stay
- * sequential on that core; cross-CPU callers still spin, and the
- * holder always progresses. CONSOLE_REENTRANT can never collide with
- * a real pushf result: the upper 32 RFLAGS bits read as zero. */
-#define CONSOLE_REENTRANT ((uint64_t)-1)
-static volatile uint32_t con_owner = (uint32_t)-1;
-
+/* BUG-071: the 0.20.x owner-tracking RE-ENTRANT lock let an IRQ that
+ * fired on a core mid-write bypass the lock and print raw; the
+ * interrupted holder's line continued after it, so kernel/diag lines
+ * landed in the MIDDLE of user lines - seen in the 0.22.0 log as
+ * "fok: pid 6" (forkdemo split by a kernel spawn line) and
+ * "52:55:0a:forkdemo:" (pingdemo's MAC split). The deadlock BUG-063
+ * guarded against is gone the proper way: the lock keeps interrupts
+ * disabled for the WHOLE hold, so an ISR can never fire while this
+ * core holds the console, and a cross-CPU caller merely spins for one
+ * line. Console emission never sleeps or switches, so the hold is
+ * bounded: one formatted line over the 16550 FIFO. */
 uint64_t console_lock_take(void) {
-    if (con_owner == smp_cpu_index())
-        return CONSOLE_REENTRANT;    /* our own core re-entered mid-write */
-    uint64_t fl = spin_lock_irqsave(&con_lock);
-    con_owner = smp_cpu_index();
-    return fl;
+    return spin_lock_irqsave(&con_lock);
 }
 
 void console_lock_give(uint64_t fl) {
-    if (fl == CONSOLE_REENTRANT)
-        return;
-    con_owner = (uint32_t)-1;
     spin_unlock_irqrestore(&con_lock, fl);
 }
 

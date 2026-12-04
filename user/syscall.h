@@ -29,6 +29,12 @@
                          /*   op 1 resize mounted TFS: label[16]+u32 size */
                          /*   op 2 create data partition: label[16]+u32   */
                          /*   op 3 delete by label: label[16]             */
+#define SYS_FS_TRASH 15 /* rdi=op rsi=arg(NUL path) -> 0/-1              */
+                         /*   op 1 trash a file  (arg = store path)       */
+                         /*   op 2 restore from trash (arg = name)        */
+                         /*   op 3 purge the trash bin                    */
+#define SYS_FS_TRASH_LIST 16 /* rdi=buf rsi=cap -> count; buf gets one
+                                NUL-terminated name per line, gated     */
 
 /* stdin plumbing (see syscall.c): the kernel terminal hands the
  * keyboard over ("sh" command), keys flow here, SYS_READ(0) serves
