@@ -163,6 +163,32 @@ void sched_add(tcb_t *t) {
         smp_ipi_broadcast_others();
 }
 
+/* 0.31.0: unlink a thread from the run queue (End Task path). The
+   caller marks the TCB DEAD afterwards; a woken DEAD thread is ignored
+   by sched_wake, so a sleeping strand needs no queue surgery. */
+bool sched_remove(tcb_t *t) {
+    if (!t)
+        return false;
+    uint64_t fl = spin_lock_irqsave(&rq_lock);
+    tcb_t **pp = &rq_head;
+    bool found = false;
+    while (*pp) {
+        if (*pp == t) {
+            *pp = t->rq_next;
+            if (t->rq_next)
+                t->rq_next->rq_prev = t->rq_prev;
+            if (t->rq_prev)
+                t->rq_prev->rq_next = t->rq_next;
+            t->rq_next = t->rq_prev = 0;
+            found = true;
+            break;
+        }
+        pp = &(*pp)->rq_next;
+    }
+    spin_unlock_irqrestore(&rq_lock, fl);
+    return found;
+}
+
 void sched_wake(tcb_t *t) {
     if (t && t->state == THREAD_SLEEPING)
         sched_add(t);

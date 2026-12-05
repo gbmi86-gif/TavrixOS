@@ -20,6 +20,10 @@ unsigned drvman_register(driver_t *d) {
 
 unsigned drvman_count(void) { return nreg; }
 
+driver_t *drvman_driver_at(unsigned idx) {
+    return idx < nreg ? registry[idx] : (void *)0;
+}
+
 unsigned drvman_attached(void) {
     unsigned n = 0;
     for (unsigned i = 0; i < devmgr_count(); i++)
@@ -66,6 +70,7 @@ void drvman_init(void) {
     drvman_register(&drv_e1000);
     drvman_register(&drv_ahci);
     drvman_register(&drv_usb);
+    drvman_register(&drv_uvc);         /* 0.29.0: webcam class visible */
     /* 0.19.0 module manifests: validate dependencies once, at load.
      * A dep names a module that must be registered by now (layer deps
      * like "blkdev" are satisfied by the subsystem being linked in -

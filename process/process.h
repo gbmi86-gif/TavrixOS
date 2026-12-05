@@ -37,6 +37,7 @@ typedef struct process {
     uint8_t           status;        /* 0 running, 1 killed            */
     /* fork/exec (0.9): real per-process address spaces */
     uint8_t           user_as;       /* ring-3 task with private AS    */
+    uint32_t          lbt_map_mask;  /* 0.31.0: books synced via SYS_LBT */
     struct process   *parent;        /* fork parent (0 = kernel spawn) */
     volatile uint8_t  exited;        /* SYS_EXIT ran on this process   */
     volatile long     exit_code;     /* code passed to SYS_EXIT        */

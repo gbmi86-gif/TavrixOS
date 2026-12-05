@@ -13,6 +13,7 @@
  * gets -1.
  */
 #include "syscall.h"
+#include "lbt.h"
 #include "../memory/pmm.h"
 #include "../process/process.h"
 #include "../memory/page.h"
@@ -24,9 +25,11 @@
 #include "../time/clock.h"
 #include "../fs/tfsd.h"
 #include "../fs/tdf.h"
-#include "../fs/store.h"
 #include "../fs/diskman.h"
 #include "../fs/store.h"
+#include "../users/user_accounts.h"
+#include "../sessions/session.h"
+#include "../crypto/sha256.h"
 #include "../drivers/net_e1000.h"
 #include "../memory/heap.h"
 #include "../cpu/spinlock.h"
@@ -358,7 +361,18 @@ static void syscall_handler(isr_frame_t *f) {
                                               erases a disk on its own  */
         f->rax = store_format() ? 0 : -1;
         break;
-    case SYS_FS_TRASH: {                   /* 0.25.0 trash bin: op 1 trash
+    case SYS_FS_TRASH: {
+        if (f->rdi == 1 && f->rsi) {       /* 0.27.0: same workspace rule
+                                              for trashing files        */
+            char tp[TFS_PATH_MAX];
+            if (copy_user_str(tp, f->rsi, TFS_PATH_MAX - 1) &&
+                !login_path_allowed(tp)) {
+                kprintf("[fs] trash %s refused by session policy\n", tp);
+                f->rax = -1;
+                break;
+            }
+        }
+        /* 0.25.0 trash bin: op 1 trash
                                               a file / 2 restore / 3 purge;
                                               the arg is ring-3 memory and
                                               goes through copy_user_str
@@ -406,6 +420,111 @@ static void syscall_handler(isr_frame_t *f) {
         if (o < cap)
             u[o] = 0;
         f->rax = (long)n;
+        break;
+    }
+    case SYS_USERS_ADMIN: {                /* 0.26.0: account registry
+                                              admin - names and passwords
+                                              go through copy_user_str,
+                                              the list buffer is gated
+                                              like SYS_FS_TRASH_LIST    */
+        long op = f->rdi;
+        if (op == 1) {                     /* create                     */
+            char name[USER_NAME_MAX];
+            if (!copy_user_str(name, f->rsi, sizeof(name) - 1)) {
+                f->rax = -1;
+                break;
+            }
+            f->rax = users_create(name, (user_type_t)f->rdx) > 0 ? 0 : -1;
+            break;
+        }
+        if (op == 2) {                     /* delete by name             */
+            char name[USER_NAME_MAX];
+            if (!copy_user_str(name, f->rsi, sizeof(name) - 1)) {
+                f->rax = -1;
+                break;
+            }
+            const user_account_t *u = find_user_by_username(name);
+            f->rax = u && users_delete(u->uid) ? 0 : -1;
+            break;
+        }
+        if (op == 3) {                     /* set password               */
+            char name[USER_NAME_MAX], pw[USER_PW_MAX + 1];
+            if (!copy_user_str(name, f->rsi, sizeof(name) - 1) ||
+                !copy_user_str(pw, f->rdx, sizeof(pw) - 1)) {
+                f->rax = -1;
+                break;
+            }
+            const user_account_t *u = find_user_by_username(name);
+            f->rax = u && users_set_password(u->uid, pw) ? 0 : -1;
+            break;
+        }
+        if (op == 4) {                     /* list                       */
+            if (!f->rsi || f->rdx < 2 ||
+                !user_mem_ok(f->rsi, (uint32_t)f->rdx)) {
+                f->rax = -1;
+                break;
+            }
+            const user_account_t *t = get_all_users_list();
+            uint32_t n = user_count();
+            uint8_t *u = (uint8_t *)(uintptr_t)f->rsi;
+            uint32_t cap = (uint32_t)f->rdx, o = 0;
+            for (uint32_t i = 0; i < n; i++) {
+                char line[64];
+                ksprintf(line, sizeof(line), "%u %s %s %s\n", t[i].uid,
+                         t[i].username, user_type_str(t[i].type),
+                         t[i].has_pw ? "pw" : "-");
+                for (unsigned c = 0; line[c]; c++)
+                    if (o + 2 < cap)
+                        u[o++] = (uint8_t)line[c];
+            }
+            if (o < cap)
+                u[o] = 0;
+            f->rax = (long)n;
+            break;
+        }
+        if (op == 5) {                     /* whoami: packed uid+type   */
+            const login_t *ses = login_current();
+            f->rax = ses ? (long)(((ses->uid & 0xff) << 8) |
+                                  (unsigned)ses->type) : -1;
+            break;
+        }
+        f->rax = -1;
+        break;
+    }
+    case SYS_LBT: {                        /* 0.31.0: Linker Book sync */
+        /* name/sym/buf are user pointers: they are copied or gated
+           here, the loader only ever sees kernel-side copies */
+        char kname[16], ksym[24];
+        void *kbuf = 0;
+        unsigned long cap = 0;
+        kname[0] = ksym[0] = 0;
+        if (f->rdi == 1) {
+            if (!copy_user_str(kname, f->rsi, sizeof(kname) - 1)) {
+                f->rax = -1;
+                break;
+            }
+        } else if (f->rdi == 2) {
+            if (!copy_user_str(ksym, f->rsi, sizeof(ksym) - 1)) {
+                f->rax = -1;
+                break;
+            }
+        } else if (f->rdi == 3) {
+            cap = f->rdx;
+            if (!f->rsi || !cap || cap > 1024 ||
+                !user_mem_ok(f->rsi, cap)) {
+                f->rax = -1;
+                break;
+            }
+            kbuf = (void *)(uintptr_t)f->rsi;
+        } else {
+            f->rax = -1;
+            break;
+        }
+        f->rax = lbt_syscall((long)f->rdi,
+                             f->rdi == 1 ? kname : 0,
+                             f->rdi == 2 ? ksym : 0,
+                             kbuf, cap,
+                             (cur && cur->owner) ? cur->owner : 0);
         break;
     }
     case SYS_PARTCTL: {                    /* 0.20.2: TDF disk manager   */
@@ -508,6 +627,15 @@ static void syscall_handler(isr_frame_t *f) {
         long fd = -1;
         if (copy_user_str(path, f->rdi, TFS_PATH_MAX - 1) &&
             (f->rsi == 0 || f->rsi == 1)) {
+            if (f->rsi == 1 && (!login_path_allowed(path) ||
+                                !login_guest_can_create(path))) {
+                /* 0.27.0: admin writes everywhere; local and guest
+                   accounts only inside /users/<name>/, guests also
+                   under the GUEST_MAX_FILES cap */
+                kprintf("[fs] open %s mode 1 refused by session policy\n",
+                        path);
+                break;                     /* fd stays -1             */
+            }
             if (!uf)
                 break;
             for (int i = 0; i < UFILE_MAX && fd < 0; i++) {

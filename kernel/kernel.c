@@ -4,6 +4,8 @@
  */
 #include "kernel.h"
 #include "gem/gem.h"
+#include "user/exec.h"
+#include "user/lbt.h"
 #include "kprintf.h"
 #include "string.h"
 #include "cpu/cpu.h"
@@ -172,6 +174,13 @@ void kmain(bootinfo_t *bi_phys) {
        drivers have registered their disks (tfsd mounts via blk_* -
        ata0 on this board, ahci0 wherever a controller exists) */
     store_init();                        /* TavrixFS on disk, ramfs fallback */
+    users_init();
+    exec_init();                         /* 0.30.0: tosr/taex layers   */
+    exec_seed_program_folders();         /* 0.33.1: real .taex copies   */
+    lbt_init();                          /* 0.31.0: Linker Book loader */                        /* 0.24.0: account registry -
+                                            before the self tests, the
+                                            registry test needs the
+                                            seeded owner (0.26.0 fix) */
     kprintf("[fs] store: %s, %u entries, %u B used\n",
             store_backend(), store_count(), store_used_bytes());
 
@@ -233,11 +242,12 @@ void kmain(bootinfo_t *bi_phys) {
                            timer_irq0_count(c), sched_ipi_count(c));
         kprintf("%s\n", lb);
     }
-    users_init();                         /* 0.24.0: account registry   */
     if (gem_start()) {                    /* Gem: graphical desktop v1 */
         for (;;) {
             sti();
             hlt();
+            if (gem_take_welcome_request())
+                gem_session_cycle();       /* Log out / Switch user     */
             int ch;
             while ((ch = kbd_getchar()) >= 0)
                 if (ch == 0x1B) {          /* ESC: back to text UI      */

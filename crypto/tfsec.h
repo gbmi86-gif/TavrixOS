@@ -19,7 +19,7 @@
 
 #define TFSEC_MAGIC       0x43534654u /* "TFSC" little-endian            */
 #define TFSEC_VERSION     1
-#define TFSEC_MAX         8           /* mirrors ULOAD_MAX_PROGS         */
+#define TFSEC_MAX         9           /* mirrors ULOAD_MAX_PROGS         */
 #define TFSEC_REC_SIZE    88          /* name16 + size + off + sig64     */
 #define TFSEC_TABLE_SECT  8           /* 4 KiB table window              */
 

@@ -32,7 +32,7 @@
                                               commands (0.20.4)          */
 #define ULOAD_MAGIC      0x41525654u     /* "TVRA" little-endian           */
 #define ULOAD_VERSION    2
-#define ULOAD_MAX_PROGS  8
+#define ULOAD_MAX_PROGS  9
 #define STACK_BASE       0x11000000ull
 #define STACK_STRIDE     0x100000ull
 #define STACK_PAGES      4               /* 16 KiB per program             */
@@ -192,6 +192,84 @@ bool uload_available(void) {
     return true;
 }
 
+/* 0.30.0: map a flat payload into a fresh private address space and
+ * start it in ring 3. payload is `size` bytes linked at `entry` (the
+ * code is built -fno-pic, so it must land at its link base); memsz may
+ * exceed size for bss. slot picks the stack stride and, for the boot
+ * archive, the splash share. Returns false on any refusal. */
+static bool uload_start_payload(const char *name, const uint8_t *payload,
+                                uint32_t size, uint64_t entry,
+                                uint32_t memsz, uint32_t slot,
+                                bool splash, int splash_i, int splash_n) {
+    if (!name || !payload || size == 0 || size > 64 * 1024u ||
+        memsz > 128 * 1024u)
+        return false;
+    if (entry < 0x10000000ull || entry + memsz > 0x11000000ull)
+        return false;                  /* link bases live below the
+                                          0x11000000 stack region        */
+    process_t *pr = process_create_user(name, 0);
+    if (!pr)
+        return false;
+    uint32_t mem = memsz > size ? memsz : size;
+    uint32_t pages = (mem + 4095) / 4096;
+    for (uint32_t p = 0; p < pages; p++) {
+        uint64_t fr = pmm_alloc();
+        if (!fr)
+            return false;
+        /* BUG-066: the copy window's leaf PTE is shared across address
+         * spaces (PML4[400]) - stage with the window lock held, per
+         * page, interrupts off (see the archive path for the history) */
+        uint64_t wl = spin_lock_irqsave(&page_window_lock);
+        if (!page_map(PAGE_COPY_VA, fr, PAGE_PRESENT | PAGE_WRITE)) {
+            spin_unlock_irqrestore(&page_window_lock, wl);
+            pmm_free(fr);
+            return false;
+        }
+        uint32_t n = size > p * 4096 ? size - p * 4096 : 0;
+        if (n > 4096)
+            n = 4096;
+        uint8_t *w = (uint8_t *)(uintptr_t)PAGE_COPY_VA;
+        if (n)
+            memcpy(w, payload + p * 4096, n);
+        for (uint32_t z = n; z < 4096; z++)
+            w[z] = 0;                  /* payload tail + bss is zeroed */
+        page_unmap(PAGE_COPY_VA);
+        spin_unlock_irqrestore(&page_window_lock, wl);
+        if (!page_map_into(pr->pml4_phys, entry + p * 4096ull, fr,
+                           PAGE_PRESENT | PAGE_WRITE | PAGE_USER)) {
+            pmm_free(fr);
+            return false;
+        }
+    }
+    uint64_t stack_lo = STACK_BASE + slot * STACK_STRIDE;
+    for (uint32_t p = 0; p < STACK_PAGES; p++) {
+        uint64_t fr = pmm_alloc();
+        if (!fr)
+            return false;
+        if (!page_map_into(pr->pml4_phys, stack_lo + p * 4096ull, fr,
+                           PAGE_PRESENT | PAGE_WRITE | PAGE_USER)) {
+            pmm_free(fr);
+            return false;
+        }
+    }
+    tcb_t *t = thread_create_user(name, entry,
+                                  stack_lo + STACK_PAGES * 4096ull, 0);
+    if (!t) {
+        process_kill(pr);
+        return false;
+    }
+    process_attach_thread(pr, t);
+    thread_launch(t);
+    kprintf("[user] %s: %u B loaded at %p (entry %p, private AS %x), ring-3 started\n",
+            name, (unsigned)size,
+            (void *)(uintptr_t)entry, (void *)(uintptr_t)entry,
+            (unsigned)pr->pml4_phys);
+    if (splash)
+        video_boot_splash(12 + 28 * splash_i /
+                          (splash_n ? splash_n : 1), "loading OS");
+    return true;
+}
+
 /* load + launch archive program i (dir entry index) */
 static bool uload_spawn_at(uint32_t i) {
     if (!uload_available())
@@ -221,75 +299,14 @@ static bool uload_spawn_at(uint32_t i) {
             return false;
         }
 
-        /* every ring-3 program now runs in a PRIVATE address space:
-         * process_create_user hands out an empty-user PML4 and we map
-         * payload + stack into it through page_map_into; payload bytes
-         * are staged through the kernel copy window (PAGE_COPY_VA) so
-         * no CR3 dance is needed */
-        process_t *pr = process_create_user(e->name, 0);
-        if (!pr)
+        /* every ring-3 program now runs in a PRIVATE address space -
+         * 0.30.0: the mapping body lives in uload_start_payload so the
+         * .taex container loader launches programs without duplicating
+         * the page-window dance */
+        if (!uload_start_payload(e->name, img + e->off_sectors * 512,
+                                 e->size, e->entry, mem, i, true, (int)i,
+                                 (int)h->count))
             return false;
-        uint32_t pages = (mem + 4095) / 4096;
-        for (uint32_t p = 0; p < pages; p++) {
-            uint64_t fr = pmm_alloc();
-            if (!fr)
-                return false;
-            /* BUG-066: the copy window's leaf PTE is shared across
-             * address spaces (PML4[400]) - this staging loop used it
-             * WITHOUT the BUG-024 window lock, so a concurrent fork or
-             * spawn on another core could unmap it under the memcpy
-             * (page fault at PAGE_COPY_VA). Hold the lock with
-             * interrupts off per page. */
-            uint64_t wl = spin_lock_irqsave(&page_window_lock);
-            if (!page_map(PAGE_COPY_VA, fr, PAGE_PRESENT | PAGE_WRITE)) {
-                spin_unlock_irqrestore(&page_window_lock, wl);
-                pmm_free(fr);
-                return false;
-            }
-            uint32_t off = e->off_sectors * 512 + p * 4096;
-            uint32_t n = e->size > p * 4096 ? e->size - p * 4096 : 0;
-            if (n > 4096)
-                n = 4096;
-            uint8_t *w = (uint8_t *)(uintptr_t)PAGE_COPY_VA;
-            if (n)
-                memcpy(w, img + off, n);
-            for (uint32_t z = n; z < 4096; z++)
-                w[z] = 0;              /* payload tail + bss is zeroed */
-            page_unmap(PAGE_COPY_VA);
-            spin_unlock_irqrestore(&page_window_lock, wl);
-            if (!page_map_into(pr->pml4_phys, e->entry + p * 4096ull, fr,
-                               PAGE_PRESENT | PAGE_WRITE | PAGE_USER)) {
-                pmm_free(fr);
-                return false;
-            }
-        }
-        uint64_t stack_lo = STACK_BASE + i * STACK_STRIDE;
-        for (uint32_t p = 0; p < STACK_PAGES; p++) {
-            uint64_t fr = pmm_alloc();
-            if (!fr)
-                return false;
-            if (!page_map_into(pr->pml4_phys, stack_lo + p * 4096ull, fr,
-                               PAGE_PRESENT | PAGE_WRITE | PAGE_USER)) {
-                pmm_free(fr);
-                return false;
-            }
-        }
-
-        tcb_t *t = thread_create_user(e->name, e->entry,
-                                      stack_lo + STACK_PAGES * 4096ull, 0);
-        if (!t) {
-            process_kill(pr);
-            return false;
-        }
-        process_attach_thread(pr, t);
-        thread_launch(t);
-        kprintf("[user] %s: %u B loaded at %p (entry %p, private AS %x), ring-3 started\n",
-                e->name, (unsigned)e->size,
-                (void *)(uintptr_t)e->entry, (void *)(uintptr_t)e->entry,
-                (unsigned)pr->pml4_phys);
-        /* BUG-047: userland bring-up owns the 10-40% splash segment */
-        video_boot_splash(12 + 28 * (int)(i + 1) / (int)h->count,
-                          "loading OS");
     }
     return true;
 }
@@ -314,4 +331,34 @@ bool uload_spawn(const char *name) {
             return uload_spawn_at(i);
     }
     return false;                       /* not in the archive */
+}
+
+/* 0.30.0: .taex container support - launch a payload buffer at its
+ * link base (entry) in a private address space; slot 10.. picks a
+ * stack stride clear of the boot archive */
+bool uload_exec_buf(const char *name, const void *buf, uint32_t size,
+                    uint64_t entry, uint32_t slot) {
+    return uload_start_payload(name, buf, size, entry, size, slot,
+                               false, 0, 0);
+}
+
+/* 0.30.0: bytes of one signed-archive program, for tools that wrap a
+ * verified payload into a container (the .taex self test does) */
+const uint8_t *uload_program_bytes(const char *name, uint32_t *size,
+                                   uint64_t *entry) {
+    if (!uload_available() || !name)
+        return 0;
+    uload_hdr_t *h = (uload_hdr_t *)img;
+    for (uint32_t i = 0; i < h->count; i++) {
+        uload_ent_t *e =
+            (uload_ent_t *)(img + 512 + i * sizeof(uload_ent_t));
+        if (strncmp(e->name, name, 16) == 0) {
+            if (size)
+                *size = e->size;
+            if (entry)
+                *entry = e->entry;
+            return img + e->off_sectors * 512;
+        }
+    }
+    return 0;
 }

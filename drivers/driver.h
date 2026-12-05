@@ -76,6 +76,7 @@ void drvman_modules_report(void (*emit)(const char *line));
 void     drvman_init(void);              /* register builtins + load  */
 unsigned drvman_register(driver_t *d);
 unsigned drvman_count(void);             /* registered drivers        */
+driver_t *drvman_driver_at(unsigned idx); /* indexed registry view     */
 unsigned drvman_attached(void);          /* devices with a driver     */
 
 /* ---- device manager (devmgr.c) ---- */
@@ -124,5 +125,6 @@ extern driver_t drv_monitor;
 extern driver_t drv_e1000;
 extern driver_t drv_ahci;
 extern driver_t drv_usb;
+extern driver_t drv_uvc;
 
 #endif /* TAVRIX_DRIVERS_DRIVER_H */

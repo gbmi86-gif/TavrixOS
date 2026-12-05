@@ -58,6 +58,21 @@ void    thread_sleep_ms(uint32_t ms);/* must be called in-thread        */
 void    thread_exit(void) __attribute__((noreturn));
 void    thread_entry_trampoline_c(void); /* called from context.asm     */
 tcb_t  *thread_by_id(uint64_t id);
+/* 0.30.0: bounded snapshot of the live thread table for the task
+ * manager (tmr.tosr) - copies under the list lock, skips DEAD threads */
+typedef struct {
+    uint64_t   id, vruntime, cpu_time;
+    char       name[24];
+    const char *state;
+    int32_t    nice;
+    uint32_t   weight;
+} thread_info_t;
+unsigned threads_snapshot(thread_info_t *out, unsigned max);
+
+/* 0.31.0: End Task - 0 ok, <0 refused (-1 unknown, -2 self,
+   -3 kernel-owned, -4 dead, -5 running elsewhere) */
+int      thread_terminate(uint64_t tid);
+
 uint64_t thread_count(void);
 void    thread_dump(void);               /* table via kprintf          */
 

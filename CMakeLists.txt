@@ -69,11 +69,17 @@ set(KERNEL_SOURCES
     drivers/net_e1000.c
     drivers/sata_ahci.c
     drivers/usb_uhci.c
+    drivers/uvc_cam.c
     fs/ramfs.c
     fs/store.c
     user/syscall.c
     user/uload.c
+    user/exec.c
+    user/lbt.c
+    user/lbt_embed.h
     users/user_accounts.c
+    sessions/session.c
+    gui/widgets.c
     gdt/gdt.c
     idt/idt.c
     cpu/cpu.c
@@ -178,7 +184,7 @@ add_custom_target(bootasm DEPENDS
 # ---- ring-3 user programs (archive embedded at byte 48 MiB) ----
 # one 1 MiB VA slot per program: 0x10000000 + i * 0x100000, kept in
 # sync with scripts/mkimage.py (USER_BASE / USER_STRIDE)
-set(USER_PROGS hello fsdemo sh forkdemo fddemo clockdemo pingdemo)
+set(USER_PROGS hello fsdemo sh forkdemo fddemo clockdemo pingdemo libdemo icondemo)
 set(_ui 0)
 foreach(p ${USER_PROGS})
     math(EXPR _ubase "0x10000000 + ${_ui} * 0x100000")
@@ -205,6 +211,25 @@ foreach(p ${USER_PROGS})
     math(EXPR _ui "${_ui} + 1")
 endforeach()
 add_custom_target(tavrix_user DEPENDS ${USER_BINS})
+
+# ---- 0.31.0: LBT linker book - pack libfmt.lbt and emit the
+# kernel-resident header the loader validates at boot ----
+set(LBT_BASE 335544320)                # 0x14000000 library district
+set(BASE ${LBT_BASE})
+configure_file(${CMAKE_SOURCE_DIR}/user/user.ld.tmpl
+               ${CMAKE_BINARY_DIR}/libfmt.ld @ONLY)
+add_custom_command(
+    OUTPUT  ${CMAKE_SOURCE_DIR}/user/lbt_embed.h
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/mklbt.py
+    DEPENDS ${CMAKE_SOURCE_DIR}/user/libfmt.c
+            ${CMAKE_SOURCE_DIR}/user/libpgv.c
+            ${CMAKE_SOURCE_DIR}/user/gem32.c
+            ${CMAKE_SOURCE_DIR}/user/pgv32_icons.h
+            ${CMAKE_SOURCE_DIR}/user/pgv_font_8x16.c
+            ${CMAKE_SOURCE_DIR}/user/user.ld.tmpl
+            ${CMAKE_SOURCE_DIR}/scripts/mklbt.py
+    COMMENT "packing libfmt.lbt + libpgv.lbt -> user/lbt_embed.h"
+)
 
 # ---- disk + ISO images ----
 add_custom_target(images ALL

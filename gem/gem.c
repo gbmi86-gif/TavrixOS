@@ -19,6 +19,12 @@
 #include "../scheduler/scheduler.h"
 #include "../smp/smp.h"
 #include "../memory/pmm.h"
+#include "../user/lbt.h"
+#include "../user/libpgv.h"
+#include "../user/gem32.h"
+#include "../user/pgv32_icons.h"
+#include "../user/pgv_icons.h"
+#include "../fs/store.h"
 #include "../memory/heap.h"
 #include "../cpu/cpu.h"
 #include "../time/time.h"
@@ -29,6 +35,11 @@
 #include "../kernel/kernel.h"
 #include "../kernel/tests.h"
 #include "../users/user_accounts.h"    /* 0.24.0: welcome sign-in icon  */
+#include "../gui/gui.h"                /* 0.26.0: widget toolkit        */
+#include "../sessions/session.h"       /* 0.27.0: who is at the desk    */
+#include "../fs/store.h"               /* 0.28.0: workspace file ops    */
+#include "../drivers/net_e1000.h"      /* 0.28.0: live arp probe        */
+#include "../user/exec.h"               /* 0.30.0: tosr/taex registries  */
 
 #include <stddef.h>
 
@@ -93,10 +104,14 @@ static bool taskbar_hit(uint32_t cx, uint32_t cy) {
 #define MENU_W      208
 #define MENU_ROW_H  26
 #define MENU_TOP_PAD 8
-enum { MI_SHELL, MI_TESTS, MI_ABOUT, MI_THEME, MI_SEP,
-       MI_REBOOT, MI_SHUTDOWN, MI_COUNT };
+enum { MI_CONTROL, MI_SHELL, MI_TESTS, MI_ABOUT, MI_ACCOUNTS,
+       MI_FILES, MI_TASKMGR, MI_LOGOUT, MI_LOGOFF, MI_SWITCH, MI_THEME,
+       MI_SEP, MI_REBOOT, MI_SHUTDOWN, MI_COUNT };
 static const char *menu_labels[MI_COUNT] = {
-    "Gem shell", "Self tests", "About TavrixOS", "Wallpaper theme", "",
+    "Control Center", "Gem shell", "Self tests", "About TavrixOS",
+    "Accounts & profile", "Files", "Task Manager",
+    "Log out", "Log off", "Switch user",
+    "Wallpaper theme", "",
     "Restart", "Shut down",
 };
 static bool menu_open;
@@ -108,7 +123,8 @@ static bool menu_open;
  * open window has a z rank, clicks raise the window under the tip to
  * ++z_top, and the desktop paints them lowest-z first (ties keep the
  * creation order). */
-enum { WIN_SHELL, WIN_TESTS, WIN_ABOUT, WIN_COUNT };
+enum { WIN_SHELL, WIN_TESTS, WIN_ABOUT, WIN_ACCOUNTS, WIN_FILES,
+       WIN_CONTROL, WIN_TASKMGR, WIN_COUNT };
 typedef struct {
     bool     open;
     uint32_t x, y, w, h;
@@ -122,6 +138,11 @@ static gwin_t wins[WIN_COUNT] = {
     { false, 300, 170, 480, 360, 0, "Gem shell",          false, false, 0, 0, 0, 0 },
     { false, 330, 210, 430, 290, 0, "Self test results",  false, false, 0, 0, 0, 0 },
     { false, 350, 240, 400, 250, 0, "About TavrixOS",     false, false, 0, 0, 0, 0 },
+    { false, 340, 200, 520, 330, 0, "Accounts",           false, false, 0, 0, 0, 0 },
+    { false, 360, 180, 500, 330, 0, "Files",              false, false, 0, 0, 0, 0 },
+    { false, 40, 16, 944, 700, 0, "Control Center",       false, false, 0, 0, 0, 0 },
+    { false, 340, 150, 560, 440, 0, "Task Manager (tmr.tosr)",
+      false, false, 0, 0, 0, 0 },
 };
 static uint32_t z_top = 1;                 /* any z < 1 can be raised   */
 
@@ -160,12 +181,61 @@ static int win_topmost_at(uint32_t cx, uint32_t cy) {
  * minimized flag (the _ button set it) */
 static void gem_desktop_repaint(void);     /* defined below             */
 static void draw_shell(void);
+static void draw_accounts(void);           /* 0.26.0 accounts window    */
+static void accounts_panel_build(void);
+static void cursor_erase(void);
+static int welcome_row_at(uint32_t cx, uint32_t cy);
+void gem_request_welcome(void);            /* 0.27.0 session plumbing  */
+bool gem_take_welcome_request(void);
+void gem_session_cycle(void);
+static void gem_close_all_windows(void);
+static void accounts_click_body(uint32_t cx, uint32_t cy);
+static void accounts_key(char c);
+static void draw_files(void);              /* 0.28.0 files window        */
+static void draw_taskmgr(void);            /* 0.30.0 task manager        */
+static void tm_panel_build(void);
+static void tm_refresh(void);
+static void tm_click_body(uint32_t cx, uint32_t cy);
+static void files_panel_build(void);
+static void files_refresh(void);
+static void files_click_body(uint32_t cx, uint32_t cy);
+static void files_key(char c);
+static void draw_control(void);            /* 0.28.0 control center      */
+static int  cc_mod;                        /* active module, 0 = Home    */
+static void control_panel_build(void);
+static void cc_module_refresh(int m);
+static void control_click_body(uint32_t cx, uint32_t cy);
+static void dm_rebuild(void);              /* 0.29.0 device manager      */
+static void dm_do_update(void);
+static void dm_do_add(void);
+static void dm_do_scan(void);
+static uint32_t dm_visible_count(void);
+static int dm_visible_row(uint32_t v);
+static void control_key(char c);
 static void win_toggle(int i) {
     gwin_t *g = &wins[i];
     g->open = !g->open;
     if (g->open) {
         g->z = ++z_top;
         g->minimized = false;
+        if (i == WIN_ACCOUNTS)
+            accounts_panel_build();    /* toolkit state on first open  */
+        if (i == WIN_FILES) {
+            files_panel_build();
+            files_refresh();           /* rows for the current session */
+        }
+        if (i == WIN_CONTROL) {
+            control_panel_build();     /* widgets + live module data   */
+            cc_module_refresh(cc_mod);
+            dm_rebuild();              /* device manager tree          */
+        }
+        if (i == WIN_TASKMGR) {
+            tm_refresh();              /* fresh snapshot per open      */
+            exec_tosr_set_state("tmr.tosr", "running");
+            kprintf("[gem] tmr.tosr: task manager open - %u live "
+                    "thread(s), %u taex installed\n",
+                    (unsigned)thread_count(), exec_taex_count());
+        }
     }
     gem_desktop_repaint();
 }
@@ -220,6 +290,23 @@ static void menu_action(int item) {
     case MI_SHELL:    win_toggle(WIN_SHELL); break;
     case MI_TESTS:    win_toggle(WIN_TESTS); break;
     case MI_ABOUT:    win_toggle(WIN_ABOUT); break;
+    case MI_ACCOUNTS: win_toggle(WIN_ACCOUNTS); break;
+    case MI_FILES:    win_toggle(WIN_FILES); break;
+    case MI_TASKMGR:  win_toggle(WIN_TASKMGR); break;
+    case MI_CONTROL:  win_toggle(WIN_CONTROL); break;
+    case MI_LOGOUT:   login_end(false);      /* desk empty afterwards  */
+                      gem_close_all_windows();
+                      gem_request_welcome();
+                      break;
+    case MI_LOGOFF:   login_end(false);      /* same end-state, logged
+                                                  as a plain sign-off   */
+                      gem_close_all_windows();
+                      gem_request_welcome();
+                      break;
+    case MI_SWITCH:   login_end(true);       /* fast user switching:
+                                                  the windows survive   */
+                      gem_request_welcome();
+                      break;
     case MI_THEME:    theme = (theme + 1) % 3;
                       kprintf("[gem] theme -> %d\n", theme);
                       gem_desktop_repaint();
@@ -874,6 +961,129 @@ static void wall_render(uint32_t W, uint32_t H) {
     }
 }
 
+/* 0.32.0: PGV desktop icons - the libpgv Linker Book renders the
+   sample icons of the Hoobi PGV project (seeded in TFSD). The kernel
+   maps the book into its own address space and calls the exports
+   directly: one loader, both layers. */
+#define PGV_DESK_SZ   48
+static uint8_t  pgv_desk_px[PGV_ICON_COUNT][PGV_DESK_SZ * PGV_DESK_SZ * 4];
+static uint8_t  pgv_desk_ok[PGV_ICON_COUNT];
+static uint8_t  pgv_scratch[64 * 1024];
+static unsigned pgv_desk_rendered;
+
+static void pgv_desk_init(void) {
+    int bk = lbt_find("libpgv.lbt");
+    if (bk < 0) {
+        kprintf("[gem] pgv icons: libpgv book missing - no icons\n");
+        return;
+    }
+    if (!lbt_kernel_map((unsigned)bk))
+        return;
+    long rfn = lbt_export_global("pgv_render");
+    if (rfn <= 0)
+        return;
+    long (*pgv_render)(const uint8_t *, uint32_t, PGV_Arena *,
+                       uint8_t *, uint32_t, uint32_t, uint32_t,
+                       uint32_t) = (void *)(uintptr_t)rfn;
+    PGV_Arena ar = { pgv_scratch, pgv_scratch,
+                     pgv_scratch + sizeof(pgv_scratch) };
+    for (unsigned i = 0; i < PGV_ICON_COUNT; i++) {
+        uint8_t buf[2048];
+        uint32_t len = 0;
+        char path[24];
+        unsigned k = 0;
+        for (; pgv_icons[i].name[k] && k < 16; k++)
+            path[k] = pgv_icons[i].name[k];
+        path[k++] = '.';
+        path[k++] = 'p';
+        path[k++] = 'g';
+        path[k++] = 'v';
+        path[k] = 0;
+        if (!store_get(path, buf, sizeof(buf), &len))
+            continue;
+        long n = pgv_render(buf, len, &ar, pgv_desk_px[i],
+                            PGV_DESK_SZ, PGV_DESK_SZ, 0x1c2836, 0);
+        pgv_desk_ok[i] = (n > 0);
+        if (n > 0)
+            pgv_desk_rendered++;
+    }
+    kprintf("[gem] pgv icons: %u/%u rendered on desktop via libpgv\n",
+            pgv_desk_rendered, (unsigned)PGV_ICON_COUNT);
+}
+
+/* 0.33.0: the gem32 client - the icon pack book reached through the
+   loader, exactly like a ring-3 program would. Icons render once into
+   static buffers and the UI blits them. */
+#define G32_SZ    32
+#define G32_SMALL 16
+static uint8_t  g32_px[PGV32_ICON_COUNT][G32_SZ * G32_SZ * 4];
+static uint8_t  g32_sm[PGV32_ICON_COUNT][G32_SMALL * G32_SMALL * 4];
+static uint8_t  g32_ok[PGV32_ICON_COUNT];
+static unsigned g32_ready;
+
+static void g32_blit(int32_t x, int32_t y, uint32_t sz,
+                     const uint8_t *px) {
+    uint32_t *fb = video_fb();
+    uint32_t pitch = video_pitch() / 4;
+    int32_t W = (int32_t)video_width(), H = (int32_t)video_height();
+    for (uint32_t r = 0; r < sz; r++) {
+        int32_t yy = y + (int32_t)r;
+        if (yy < 0 || yy >= H)
+            continue;
+        for (uint32_t c = 0; c < sz; c++) {
+            int32_t xx = x + (int32_t)c;
+            if (xx < 0 || xx >= W)
+                continue;
+            const uint8_t *q = px + (r * sz + c) * 4;
+            if (q[3] > 127)
+                fb[yy * pitch + xx] =
+                    gfx_rgb(q[0], q[1], q[2]);
+        }
+    }
+}
+
+static int g32_idx_of(const char *nm) {
+    if (!nm)
+        return -1;
+    for (unsigned i = 0; i < PGV32_ICON_COUNT; i++)
+        if (pgv32_icons[i].name[0] == nm[0] &&
+            !strcmp(pgv32_icons[i].name, nm))
+            return (int)i;
+    return -1;
+}
+
+static void gem32_client_init(void) {
+    int bk = lbt_find(GEM32_BOOK);
+    if (bk < 0) {
+        kprintf("[gem] gem32: pack book missing - chips stay\n");
+        return;
+    }
+    if (!lbt_kernel_map((unsigned)bk))
+        return;
+    long fn = lbt_export_global("gem32_render_idx");
+    long cn = lbt_export_global("gem32_count");
+    if (fn <= 0 || cn <= 0)
+        return;
+    long (*g32_count)(void) = (void *)(uintptr_t)cn;
+    long (*g32_render)(uint32_t, uint8_t *, uint32_t, uint32_t,
+                       uint32_t) = (void *)(uintptr_t)fn;
+    long n = g32_count();
+    if (n != (long)PGV32_ICON_COUNT) {
+        kprintf("[gem] gem32: pack count %ld != %u - refused\n", n,
+                (unsigned)PGV32_ICON_COUNT);
+        return;
+    }
+    for (unsigned i = 0; i < (unsigned)n; i++) {
+        g32_ok[i] =
+            g32_render(i, g32_px[i], G32_SZ, G32_SZ, 0x000000) > 0 &&
+            g32_render(i, g32_sm[i], G32_SMALL, G32_SMALL, 0x000000) > 0;
+        if (g32_ok[i])
+            g32_ready++;
+    }
+    kprintf("[gem] gem32: %u/%u pack icons rendered via loader\n",
+            g32_ready, (unsigned)PGV32_ICON_COUNT);
+}
+
 static void gem_desktop_repaint(void) {
     uint32_t W = video_width(), H = video_height();
 
@@ -906,6 +1116,31 @@ static void gem_desktop_repaint(void) {
                 row[x] = gfx_rgb((uint8_t)(r + 10), (uint8_t)(g + 10),
                                  (uint8_t)(b + 12));
         }
+    }
+
+    /* 0.32.0: PGV icon column, decoded by libpgv - alpha-blended
+       over the wallpaper, labels from the gem font */
+    for (unsigned i = 0; i < PGV_ICON_COUNT; i++) {
+        if (!pgv_desk_ok[i])
+            continue;
+        uint32_t ix = 16, iy = TOP_H + 12 + i * (PGV_DESK_SZ + 34);
+        for (uint32_t y = 0; y < PGV_DESK_SZ; y++) {
+            uint32_t *row = video_fb() + (iy + y) * (video_pitch() / 4);
+            const uint8_t *px = pgv_desk_px[i] + y * PGV_DESK_SZ * 4;
+            for (uint32_t x = 0; x < PGV_DESK_SZ; x++) {
+                if (px[x * 4 + 3] > 127)
+                    row[ix + x] = gfx_rgb(px[x * 4], px[x * 4 + 1],
+                                          px[x * 4 + 2]);
+            }
+        }
+        char lb[16];
+        unsigned lo = 0;
+        for (; pgv_icons[i].name[lo] && lo < sizeof(lb) - 1; lo++)
+            lb[lo] = pgv_icons[i].name[lo];
+        lb[lo] = 0;
+        uint32_t tw = gfx_text_w(lb);
+        gfx_text(ix + (PGV_DESK_SZ - tw) / 2, iy + PGV_DESK_SZ + 6, lb,
+                 col_bar_fg);
     }
 
     /* top bar */
@@ -1000,6 +1235,10 @@ static void gem_desktop_repaint(void) {
             case WIN_SHELL: draw_shell(); break;
             case WIN_TESTS: draw_tests(); break;
             case WIN_ABOUT: draw_about(); break;
+            case WIN_ACCOUNTS: draw_accounts(); break;
+            case WIN_FILES: draw_files(); break;
+            case WIN_TASKMGR: draw_taskmgr(); break;
+            case WIN_CONTROL: draw_control(); break;
             }
         }
     }
@@ -1129,6 +1368,22 @@ static bool gem_press(uint32_t cx, uint32_t cy) {
             kprintf("[gem] drag start win %d\n", hit);
             return true;
         }
+        if (hit == WIN_ACCOUNTS) {
+            accounts_click_body(cx, cy);
+            return false;
+        }
+        if (hit == WIN_FILES) {
+            files_click_body(cx, cy);
+            return false;
+        }
+        if (hit == WIN_CONTROL) {
+            control_click_body(cx, cy);
+            return false;
+        }
+        if (hit == WIN_TASKMGR) {
+            tm_click_body(cx, cy);
+            return false;
+        }
         return false;                      /* body press: raise only    */
     }
     gem_click(cx, cy);
@@ -1186,9 +1441,1670 @@ static void gem_drag_step(void) {
         case WIN_SHELL: draw_shell(); break;
         case WIN_TESTS: draw_tests(); break;
         case WIN_ABOUT: draw_about(); break;
+        case WIN_ACCOUNTS: draw_accounts(); break;
+        case WIN_FILES: draw_files(); break;
+        case WIN_CONTROL: draw_control(); break;
+        case WIN_TASKMGR: draw_taskmgr(); break;
         }
     }
     cursor_paint();
+}
+
+/* ---- 0.28.0 User Control Panel (was the 0.26 accounts window) ----
+ * One window, three modes: LIST is the overview (rows + profile +
+ * the three actions the roadmap asked for: add user / delete user /
+ * password), ADD is the new-account form, PASSWD sets a password for
+ * the selected account (the admin row by default - exactly the
+ * "change admin password" box). Mode rows share one widget panel;
+ * gui_set_hidden() hides the two rows that do not belong to the
+ * active mode, gui_click() and the draw loop skip hidden widgets.
+ * Mutations stay admin-gated (login_current) and go through the same
+ * registry calls the shell uses via SYS_USERS_ADMIN. */
+enum { ACC_LIST, ACC_ADD, ACC_PASSWD };
+static gui_panel_t   acc_panel;
+static gui_widget_t *acc_wlist, *acc_wprofile;
+static gui_widget_t *acc_wopen_add, *acc_wdelete, *acc_wopen_pw;
+static gui_widget_t *acc_wname, *acc_wtype, *acc_wcreate, *acc_wcancel;
+static gui_widget_t *acc_wpw, *acc_wset, *acc_wcancel2;
+static char          acc_name_buf[USER_NAME_MAX];
+static char          acc_pw_buf[USER_PW_MAX + 1];
+static char          acc_prof_buf[96];
+static char          acc_hint_buf[96];
+static char          acc_row_buf[USER_ACCOUNTS_MAX][48];
+static user_type_t   acc_new_type = USER_TYPE_STANDARD;
+static bool          acc_built;
+static int           acc_mode = ACC_LIST;
+static const char   *acc_type_caps[3] = {
+    "type: admin", "type: standard", "type: guest"
+};
+
+static void draw_accounts(void);
+static void accounts_rows_refresh(void);
+static void accounts_mode_apply(void);
+
+static void accounts_panel_build(void) {
+    if (acc_built)
+        return;
+    gui_panel_init(&acc_panel);
+    gui_rect_t r;
+    r = (gui_rect_t){ 0, 0, 480, 16 };
+    gui_add(&acc_panel, GUI_LABEL, r, "user accounts control panel - "
+            "pick an action below, or a row first");
+    r = (gui_rect_t){ 0, 20, 460, 176 };
+    acc_wlist = gui_add(&acc_panel, GUI_LIST, r, 0);
+    r = (gui_rect_t){ 0, 200, 480, 16 };
+    acc_wprofile = gui_add(&acc_panel, GUI_LABEL, r, "");
+    acc_wprofile->text = acc_prof_buf;
+    r = (gui_rect_t){ 0, 218, 480, 16 };
+    gui_add(&acc_panel, GUI_LABEL, r, "");   /* hint, text = acc_hint_buf */
+    acc_panel.w[acc_panel.n - 1].text = acc_hint_buf;
+    /* LIST row */
+    r = (gui_rect_t){ 0, 240, 110, 24 };
+    acc_wopen_add = gui_add(&acc_panel, GUI_BUTTON, r, "add user");
+    r = (gui_rect_t){ 120, 240, 130, 24 };
+    acc_wdelete = gui_add(&acc_panel, GUI_BUTTON, r, "delete user");
+    r = (gui_rect_t){ 260, 240, 120, 24 };
+    acc_wopen_pw = gui_add(&acc_panel, GUI_BUTTON, r, "password");
+    /* ADD row */
+    r = (gui_rect_t){ 0, 244, 40, 16 };
+    gui_add(&acc_panel, GUI_LABEL, r, "name:");
+    r = (gui_rect_t){ 44, 240, 170, 24 };
+    acc_wname = gui_add(&acc_panel, GUI_TEXTLINE, r, 0);
+    gui_textline_buf(acc_wname, acc_name_buf, sizeof(acc_name_buf), false);
+    r = (gui_rect_t){ 224, 240, 130, 24 };
+    acc_wtype = gui_add(&acc_panel, GUI_BUTTON, r,
+                        acc_type_caps[acc_new_type]);
+    r = (gui_rect_t){ 364, 240, 62, 24 };
+    acc_wcreate = gui_add(&acc_panel, GUI_BUTTON, r, "create");
+    r = (gui_rect_t){ 436, 240, 58, 24 };
+    acc_wcancel = gui_add(&acc_panel, GUI_BUTTON, r, "cancel");
+    /* PASSWD row */
+    r = (gui_rect_t){ 0, 244, 40, 16 };
+    gui_add(&acc_panel, GUI_LABEL, r, "pw:");
+    r = (gui_rect_t){ 44, 240, 220, 24 };
+    acc_wpw = gui_add(&acc_panel, GUI_TEXTLINE, r, 0);
+    gui_textline_buf(acc_wpw, acc_pw_buf, sizeof(acc_pw_buf), true);
+    r = (gui_rect_t){ 274, 240, 62, 24 };
+    acc_wset = gui_add(&acc_panel, GUI_BUTTON, r, "set");
+    r = (gui_rect_t){ 346, 240, 66, 24 };
+    acc_wcancel2 = gui_add(&acc_panel, GUI_BUTTON, r, "cancel");
+    acc_mode = ACC_LIST;
+    accounts_mode_apply();
+    accounts_rows_refresh();
+    acc_built = true;
+}
+
+/* visibility + focus + hint per mode */
+static void accounts_mode_apply(void) {
+    bool list = acc_mode == ACC_LIST, add = acc_mode == ACC_ADD,
+         pw = acc_mode == ACC_PASSWD;
+    gui_set_hidden(acc_wopen_add, !list);
+    gui_set_hidden(acc_wdelete, !list);
+    gui_set_hidden(acc_wopen_pw, !list);
+    gui_set_hidden(acc_wname, !add);
+    gui_set_hidden(acc_wtype, !add);
+    gui_set_hidden(acc_wcreate, !add);
+    gui_set_hidden(acc_wcancel, !add);
+    gui_set_hidden(acc_wpw, !pw);
+    gui_set_hidden(acc_wset, !pw);
+    gui_set_hidden(acc_wcancel2, !pw);
+    acc_panel.w[3].text = acc_hint_buf;
+    if (add)
+        ksprintf(acc_hint_buf, sizeof(acc_hint_buf),
+                 "add user - name + type, create or cancel (Enter = "
+                 "create)");
+    else if (pw)
+        ksprintf(acc_hint_buf, sizeof(acc_hint_buf),
+                 "password for '%s' - dots, set or cancel (Enter = set)",
+                 acc_prof_buf[0] && acc_wlist->sel < user_count()
+                     ? get_all_users_list()[acc_wlist->sel].username
+                     : "?");
+    else
+        ksprintf(acc_hint_buf, sizeof(acc_hint_buf),
+                 "pick an action: add user, delete user, password - "
+                 "keys: a = add, p = password, q = close");
+    /* the focused textline follows the mode */
+    gui_widget_t *target = add ? acc_wname : (pw ? acc_wpw : 0);
+    acc_panel.focus = -1;
+    for (uint32_t i = 0; i < acc_panel.n; i++) {
+        acc_panel.w[i].focus = &acc_panel.w[i] == target;
+        if (acc_panel.w[i].focus)
+            acc_panel.focus = (int)i;
+    }
+}
+
+static void accounts_rows_refresh(void) {
+    const user_account_t *t = get_all_users_list();
+    uint32_t n = user_count();
+    for (uint32_t i = 0; i < n; i++)
+        ksprintf(acc_row_buf[i], sizeof(acc_row_buf[i]),
+                 "%u  %-14s %-8s %s", t[i].uid, t[i].username,
+                 user_type_str(t[i].type),
+                 t[i].has_pw ? "pw set" : "no pw");
+    gui_list_set_rows(acc_wlist, n);
+    if (acc_wlist->sel < n) {
+        const user_account_t *u = find_user_by_uid(
+            t[acc_wlist->sel].uid);
+        ksprintf(acc_prof_buf, sizeof(acc_prof_buf),
+                 "profile: uid %u '%s' (%s) - password: %s",
+                 u->uid, u->username, user_type_str(u->type),
+                 u->has_pw ? "set" : "none");
+    } else
+        acc_prof_buf[0] = 0;
+    accounts_mode_apply();             /* hint names the current row   */
+}
+
+/* the create action, shared by the button and the Enter key */
+static void accounts_do_create(void) {
+    const login_t *ses = login_current();
+    if (!ses || ses->type != USER_TYPE_ADMIN) {
+        kprintf("[gem] accounts: create needs an admin session\n");
+        return;
+    }
+    const char *nm = gui_textline_text(acc_wname);
+    int uid = users_create(nm, acc_new_type);
+    kprintf("[gem] accounts: create '%s' as %s -> %s\n", nm,
+            user_type_str(acc_new_type),
+            uid > 0 ? "ok" : "refused (taken/invalid/full)");
+    if (uid > 0) {
+        gui_textline_clear(acc_wname);
+        acc_mode = ACC_LIST;           /* back to the overview         */
+        accounts_mode_apply();
+    }
+    accounts_rows_refresh();
+}
+
+/* the password box: sets the selected account's password (the admin
+ * row by default - the roadmap's "change admin password"). Guests are
+ * refused by the registry itself. */
+static void accounts_do_passwd(void) {
+    const login_t *ses = login_current();
+    if (!ses || ses->type != USER_TYPE_ADMIN) {
+        kprintf("[gem] accounts: password change needs an admin "
+                "session\n");
+        return;
+    }
+    uint32_t n = user_count();
+    if (!n || acc_wlist->sel >= n) {
+        kprintf("[gem] accounts: password - no row selected\n");
+        return;
+    }
+    const user_account_t *u = &get_all_users_list()[acc_wlist->sel];
+    const char *pw = gui_textline_text(acc_wpw);
+    bool ok = users_set_password(u->uid, pw);
+    kprintf("[gem] accounts: password for '%s' -> %s\n", u->username,
+            ok ? "set (salted sha256 + new recovery question)"
+               : "refused (guest / empty / too long)");
+    gui_textline_clear(acc_wpw);
+    if (ok) {
+        acc_mode = ACC_LIST;
+        accounts_mode_apply();
+    }
+    accounts_rows_refresh();
+}
+
+static void accounts_click_body(uint32_t cx, uint32_t cy) {
+    gwin_t *g = &wins[WIN_ACCOUNTS];
+    uint32_t lx = cx - (g->x + 10), ly = cy - (g->y + 34);
+    gui_click(&acc_panel, lx, ly);
+    bool act = false;
+    if (acc_wopen_add->armed) {
+        acc_wopen_add->armed = false;
+        acc_mode = ACC_ADD;
+        gui_textline_clear(acc_wname);
+        acc_new_type = USER_TYPE_STANDARD;
+        acc_wtype->text = acc_type_caps[acc_new_type];
+        accounts_rows_refresh();
+        act = true;
+    }
+    if (acc_wopen_pw->armed) {
+        acc_wopen_pw->armed = false;
+        acc_mode = ACC_PASSWD;
+        gui_textline_clear(acc_wpw);
+        accounts_rows_refresh();
+        act = true;
+    }
+    if (acc_wcreate->armed) {
+        acc_wcreate->armed = false;
+        accounts_do_create();
+        act = true;
+    }
+    if (acc_wset->armed) {
+        acc_wset->armed = false;
+        accounts_do_passwd();
+        act = true;
+    }
+    if (acc_wcancel->armed || acc_wcancel2->armed) {
+        acc_wcancel->armed = false;
+        acc_wcancel2->armed = false;
+        acc_mode = ACC_LIST;
+        accounts_rows_refresh();
+        act = true;
+    }
+    if (acc_wdelete->armed) {
+        acc_wdelete->armed = false;
+        const login_t *ses = login_current();
+        if (!ses || ses->type != USER_TYPE_ADMIN) {
+            kprintf("[gem] accounts: delete needs an admin session\n");
+            accounts_rows_refresh();
+            draw_accounts();
+            return;
+        }
+        uint32_t n = user_count();
+        if (n && acc_wlist->sel < n) {
+            uint32_t uid = get_all_users_list()[acc_wlist->sel].uid;
+            bool ok = users_delete(uid);
+            kprintf("[gem] accounts: delete uid %u -> %s\n",
+                    (unsigned)uid, ok ? "ok" : "refused (owner/last "
+                    "admin)");
+        } else
+            kprintf("[gem] accounts: delete - no row selected\n");
+        accounts_rows_refresh();
+        act = true;
+    }
+    if (acc_wtype->armed) {
+        acc_wtype->armed = false;
+        acc_new_type = (user_type_t)((acc_new_type + 1) % 3);
+        acc_wtype->text = acc_type_caps[acc_new_type];
+        act = true;
+    }
+    if (act)
+        draw_accounts();
+}
+
+/* keyboard into the control panel: Enter submits the active form,
+ * a/p open the add-user / password forms straight from the overview */
+static void accounts_key(char c) {
+    if (c == '\r' || c == '\n') {
+        if (acc_mode == ACC_ADD)
+            accounts_do_create();
+        else if (acc_mode == ACC_PASSWD)
+            accounts_do_passwd();
+    } else if (acc_mode == ACC_LIST && (c == 'q' || c == 'Q')) {
+        win_toggle(WIN_ACCOUNTS);      /* keyboard close from the desk */
+        return;
+    } else if (acc_mode == ACC_LIST && (c == 'a' || c == 'A')) {
+        acc_mode = ACC_ADD;
+        gui_textline_clear(acc_wname);
+        acc_new_type = USER_TYPE_STANDARD;
+        acc_wtype->text = acc_type_caps[acc_new_type];
+        kprintf("[gem] accounts: add-user form opened (name + type, "
+                "Enter = create)\n");
+        accounts_rows_refresh();
+    } else if (acc_mode == ACC_LIST && (c == 'p' || c == 'P')) {
+        acc_mode = ACC_PASSWD;
+        gui_textline_clear(acc_wpw);
+        uint32_t n = user_count();
+        kprintf("[gem] accounts: password form opened for '%s'\n",
+                n && acc_wlist->sel < n
+                    ? get_all_users_list()[acc_wlist->sel].username
+                    : "?");
+        accounts_rows_refresh();
+    } else
+        gui_key(&acc_panel, c);
+    draw_accounts();
+}
+
+static void draw_accounts(void) {
+    gwin_t *g = &wins[WIN_ACCOUNTS];
+    if (!g->open || !acc_built)
+        return;
+    window(g->x, g->y, g->w, g->h, g->title);
+    uint32_t ox = g->x + 10, oy = g->y + 34;
+    for (uint32_t i = 0; i < acc_panel.n; i++) {
+        const gui_widget_t *w = &acc_panel.w[i];
+        if (w->hidden)
+            continue;
+        uint32_t x = ox + w->r.x, y = oy + w->r.y;
+        switch (w->kind) {
+        case GUI_LABEL:
+            gfx_text(x, y, w->text, col_dim);
+            break;
+        case GUI_LIST: {
+            gfx_frame(x, y, w->r.w, w->r.h, col_win_bg, col_win_border);
+            uint32_t row_h = w->r.h / 8;   /* 8 visible rows            */
+            for (uint32_t rrow = 0; rrow < w->rows && rrow < 8; rrow++) {
+                uint32_t ry = y + rrow * row_h;
+                if (rrow == w->sel)
+                    gfx_rect(x + 1, ry, w->r.w - 2, row_h,
+                             col_menu_hover);
+                gfx_text(x + 8, ry + 3, acc_row_buf[rrow], col_text);
+            }
+            break;
+        }
+        case GUI_TEXTLINE: {
+            gfx_rect(x, y, w->r.w, w->r.h, col_bar_bg);
+            gfx_frame(x, y, w->r.w, w->r.h, col_bar_bg,
+                      w->focus ? col_accent : col_btn_border);
+            if (w->secret && w->len) {
+                char dots[40];
+                for (uint32_t d = 0; d < w->len && d < sizeof(dots) - 1;
+                     d++)
+                    dots[d] = '*';
+                dots[w->len < sizeof(dots) - 1 ? w->len
+                     : sizeof(dots) - 1] = 0;
+                gfx_text(x + 6, y + 4, dots, col_text);
+            } else if (w->len)
+                gfx_text(x + 6, y + 4, w->buf, col_text);
+            if (w->focus)                  /* caret bar after the text */
+                gfx_rect(x + 8 + gfx_text_w(w->buf), y + 3, 2,
+                         w->r.h - 6, col_cursor_line);
+            break;
+        }
+        case GUI_BUTTON: {
+            uint32_t bg = w->armed ? col_accent : col_btn_bg;
+            gfx_rect(x, y, w->r.w, w->r.h, bg);
+            gfx_frame(x, y, w->r.w, w->r.h, bg, col_btn_border);
+            uint32_t tw = gfx_text_w(w->text);
+            gfx_text(x + (w->r.w - tw) / 2, y + 4, w->text, col_bar_fg);
+            break;
+        }
+        }
+    }
+}
+
+/* ---- 0.28.0 Files window: the per-user workspace browser ----
+ * Shows the signed-in account's own users/<name>/ tree (every tier -
+ * admin included - sees exactly its own workspace, which is the
+ * roadmap's isolation rule). new file respects the guest cap through
+ * login_guest_can_create, trash goes through the 0.25 trash bin, so
+ * deletions stay recoverable. */
+static gui_panel_t   fil_panel;
+static gui_widget_t *fil_wopen, *fil_wup;
+static gui_widget_t *fil_wlist, *fil_wname, *fil_wnew, *fil_wtrash,
+                    *fil_wrefresh;
+static char          fil_name_buf[48];
+static char          fil_status_buf[96];
+static char          fil_title_buf[64];
+static char          fil_row_buf[16][48];
+static store_ent_t   fil_ents[16];
+static unsigned      fil_n;
+static bool          fil_built;
+static char          fil_dir[96];      /* 0.33.0: "" = C: root view   */
+
+static void draw_files(void);
+static void files_refresh(void);
+
+static void files_ws_path(char *out, size_t cap) {
+    const login_t *ses = login_current();
+    out[0] = 0;
+    if (!ses)
+        return;
+    size_t j = 0;
+    for (; j + 1 < cap && "users/"[j]; j++)
+        out[j] = "users/"[j];
+    for (size_t k = 0; ses->name[k] && j + 1 < cap; k++, j++)
+        out[j] = ses->name[k];
+    out[j] = 0;
+}
+
+static bool file_name_ok(const char *s) {
+    if (!s || !s[0])
+        return false;
+    for (size_t i = 0; s[i]; i++) {
+        char c = s[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '-' ||
+                  c == '_';
+        if (!ok || i >= 40)
+            return false;
+    }
+    return true;
+}
+
+static void files_panel_build(void) {
+    if (fil_built)
+        return;
+    gui_panel_init(&fil_panel);
+    gui_rect_t r;
+    r = (gui_rect_t){ 0, 0, 480, 16 };
+    gui_add(&fil_panel, GUI_LABEL, r, "");
+    fil_panel.w[fil_panel.n - 1].text = fil_title_buf;
+    r = (gui_rect_t){ 0, 20, 460, 176 };
+    fil_wlist = gui_add(&fil_panel, GUI_LIST, r, 0);
+    r = (gui_rect_t){ 0, 200, 480, 16 };
+    gui_add(&fil_panel, GUI_LABEL, r, "");
+    fil_panel.w[fil_panel.n - 1].text = fil_status_buf;
+    r = (gui_rect_t){ 0, 244, 40, 16 };
+    gui_add(&fil_panel, GUI_LABEL, r, "file:");
+    r = (gui_rect_t){ 44, 240, 200, 24 };
+    fil_wname = gui_add(&fil_panel, GUI_TEXTLINE, r, 0);
+    gui_textline_buf(fil_wname, fil_name_buf, sizeof(fil_name_buf),
+                     false);
+    r = (gui_rect_t){ 254, 240, 64, 24 };
+    fil_wnew = gui_add(&fil_panel, GUI_BUTTON, r, "new");
+    r = (gui_rect_t){ 324, 240, 56, 24 };
+    fil_wtrash = gui_add(&fil_panel, GUI_BUTTON, r, "trash");
+    r = (gui_rect_t){ 386, 240, 56, 24 };
+    fil_wrefresh = gui_add(&fil_panel, GUI_BUTTON, r, "refr");
+    r = (gui_rect_t){ 386, 268, 28, 24 };
+    fil_wup = gui_add(&fil_panel, GUI_BUTTON, r, "^");
+    r = (gui_rect_t){ 418, 268, 56, 24 };
+    fil_wopen = gui_add(&fil_panel, GUI_BUTTON, r, "open");
+    fil_built = true;
+}
+
+static void files_do_open(void);
+static void files_do_up(void);
+
+static void files_refresh(void) {
+    const login_t *ses = login_current();
+    fil_n = 0;
+    if (!ses) {
+        ksprintf(fil_title_buf, sizeof(fil_title_buf),
+                 "workspace: (no session)");
+        ksprintf(fil_status_buf, sizeof(fil_status_buf),
+                 "sign in to see your workspace");
+        gui_list_set_rows(fil_wlist, 0);
+        return;
+    }
+    /* 0.33.0: the drive view - C: TFSS, windows-style. The root lists
+       the system folders; deeper levels are real TFSS directories. */
+    if (!fil_dir[0]) {
+        static const char *root_dirs[3] = { "operation", "program",
+                                            "user" };
+        for (unsigned i = 0; i < 3; i++) {
+            ksprintf(fil_ents[i].name, sizeof(fil_ents[i].name), "%s",
+                     root_dirs[i]);
+            fil_ents[i].is_dir = true;
+            fil_ents[i].size = 0;
+            ksprintf(fil_row_buf[i], sizeof(fil_row_buf[i]),
+                     "%-26s %s", root_dirs[i], "<dir>");
+        }
+        fil_n = 3;
+        gui_list_set_rows(fil_wlist, 3);
+        ksprintf(fil_title_buf, sizeof(fil_title_buf),
+                 "C: TFSS (system drive)");
+        ksprintf(fil_status_buf, sizeof(fil_status_buf),
+                 "%u folder(s) - select one and press open", fil_n);
+        return;
+    }
+    ksprintf(fil_title_buf, sizeof(fil_title_buf), "C: %s (%s)",
+             fil_dir, user_type_str(ses->type));
+    char ws[64];
+    size_t wo = 0;
+    for (; fil_dir[wo] && wo + 1 < sizeof(ws); wo++)
+        ws[wo] = fil_dir[wo];
+    ws[wo] = 0;
+    bool got = store_list(ws, fil_ents, 16, &fil_n);
+    for (unsigned i = 0; i < fil_n && i < 16; i++) {
+        char sz[16];
+        if (fil_ents[i].is_dir)
+            ksprintf(sz, sizeof(sz), "<dir>");
+        else
+            ksprintf(sz, sizeof(sz), "%u B", fil_ents[i].size);
+        ksprintf(fil_row_buf[i], sizeof(fil_row_buf[i]), "%-26s %s",
+                 fil_ents[i].name, sz);
+    }
+    gui_list_set_rows(fil_wlist, got ? fil_n : 0);
+    if (ses->type == USER_TYPE_GUEST) {
+        unsigned used = 0;
+        for (unsigned i = 0; i < fil_n && i < 16; i++)
+            if (!fil_ents[i].is_dir)
+                used++;
+        ksprintf(fil_status_buf, sizeof(fil_status_buf),
+                 "%u item(s) - guest cap: %u of %u files used", fil_n,
+                 used, (unsigned)GUEST_MAX_FILES);
+    } else
+        ksprintf(fil_status_buf, sizeof(fil_status_buf),
+                 "%u item(s) in C:%s - open enters folders", fil_n,
+                 fil_dir[0] ? fil_dir : "\"");
+}
+
+/* 0.33.0: enter the selected folder (root 'user' maps to users/) */
+static void files_do_open(void) {
+    if (!fil_n || fil_wlist->sel >= fil_n) {
+        kprintf("[gem] files: open - no row selected\n");
+        return;
+    }
+    store_ent_t *e = &fil_ents[fil_wlist->sel];
+    if (!e->is_dir) {
+        ksprintf(fil_status_buf, sizeof(fil_status_buf),
+                 "'%s' - %u B file (read-only view)", e->name,
+                 e->size);
+        kprintf("[gem] files: '%s' is a file - %u B\n", e->name,
+                e->size);
+        return;
+    }
+    char nxt[96];
+    size_t o = 0;
+    if (fil_dir[0] == 0 && !strcmp(e->name, "user")) {
+        for (; "users"[o]; o++)
+            nxt[o] = "users"[o];       /* C:\user -> users tree      */
+    } else {
+        for (; fil_dir[o]; o++)
+            nxt[o] = fil_dir[o];
+        if (o > 0 && o + 1 < sizeof(nxt))
+            nxt[o++] = '/';     /* no leading slash: TFSS paths are
+                                   root-relative (split_parent refuses
+                                   a leading '/') */
+        for (size_t k = 0; e->name[k] && o + 1 < sizeof(nxt); k++, o++)
+            nxt[o] = e->name[k];
+    }
+    nxt[o] = 0;
+    for (size_t k = 0; k + 1 < sizeof(fil_dir) && nxt[k]; k++)
+        fil_dir[k] = nxt[k];
+    fil_dir[o < sizeof(fil_dir) ? o : sizeof(fil_dir) - 1] = 0;
+    files_refresh();
+}
+
+/* 0.33.0: one level up; at root go back to the C: view */
+static void files_do_up(void) {
+    if (!fil_dir[0]) {
+        files_refresh();
+        return;
+    }
+    size_t o = 0;
+    while (fil_dir[o])
+        o++;
+    while (o > 0 && fil_dir[o - 1] != '/')
+        o--;
+    fil_dir[o ? o - 1 : 0] = 0;
+    files_refresh();
+}
+
+static void files_do_new(void) {
+    const login_t *ses = login_current();
+    if (!ses) {
+        kprintf("[gem] files: no session\n");
+        return;
+    }
+    const char *nm = gui_textline_text(fil_wname);
+    if (!file_name_ok(nm)) {
+        kprintf("[gem] files: bad file name '%s'\n", nm);
+        return;
+    }
+    char ws[64], p[96];
+    files_ws_path(ws, sizeof(ws));
+    size_t o = 0;
+    for (; ws[o] && o + 1 < sizeof(p); o++)
+        p[o] = ws[o];
+    if (o + 1 < sizeof(p))
+        p[o++] = '/';
+    for (size_t k = 0; nm[k] && o + 1 < sizeof(p); k++, o++)
+        p[o] = nm[k];
+    p[o] = 0;
+    if (!login_guest_can_create(p)) {
+        kprintf("[gem] files: guest cap reached (%u files)\n",
+                (unsigned)GUEST_MAX_FILES);
+        return;
+    }
+    store_mkdir(ws);                   /* the selftests re-create the
+                                          fs: restore the workspace if
+                                          it vanished (EEXIST is ok)   */
+    bool ok = store_put(p, "new\n", 4);
+    kprintf("[gem] files: create '%s' -> %s\n", p,
+            ok ? "ok" : "refused");
+    if (ok)
+        gui_textline_clear(fil_wname);
+    files_refresh();
+}
+
+static void files_do_trash(void) {
+    const login_t *ses = login_current();
+    if (!ses) {
+        kprintf("[gem] files: no session\n");
+        return;
+    }
+    if (!fil_n || fil_wlist->sel >= fil_n) {
+        kprintf("[gem] files: trash - no row selected\n");
+        return;
+    }
+    store_ent_t *e = &fil_ents[fil_wlist->sel];
+    if (e->is_dir) {
+        kprintf("[gem] files: '%s' is a folder - files only\n",
+                e->name);
+        return;
+    }
+    char ws[64], p[96];
+    files_ws_path(ws, sizeof(ws));
+    size_t o = 0;
+    for (; ws[o] && o + 1 < sizeof(p); o++)
+        p[o] = ws[o];
+    if (o + 1 < sizeof(p))
+        p[o++] = '/';
+    for (size_t k = 0; e->name[k] && o + 1 < sizeof(p); k++, o++)
+        p[o] = e->name[k];
+    p[o] = 0;
+    bool ok = store_trash(p);
+    kprintf("[gem] files: trash '%s' -> %s\n", p,
+            ok ? "ok (recoverable)" : "refused");
+    files_refresh();
+}
+
+static void files_click_body(uint32_t cx, uint32_t cy) {
+    gwin_t *g = &wins[WIN_FILES];
+    uint32_t lx = cx - (g->x + 10), ly = cy - (g->y + 34);
+    gui_click(&fil_panel, lx, ly);
+    bool act = false;
+    if (fil_wnew->armed) {
+        fil_wnew->armed = false;
+        files_do_new();
+        act = true;
+    }
+    if (fil_wtrash->armed) {
+        fil_wtrash->armed = false;
+        files_do_trash();
+        act = true;
+    }
+    if (fil_wrefresh->armed) {
+        fil_wrefresh->armed = false;
+        files_refresh();
+        act = true;
+    }
+    if (fil_wopen->armed) {
+        fil_wopen->armed = false;
+        files_do_open();
+        act = true;
+    }
+    if (fil_wup->armed) {
+        fil_wup->armed = false;
+        files_do_up();
+        act = true;
+    }
+    if (act)
+        draw_files();
+}
+
+static void files_key(char c) {
+    if (c == '\r' || c == '\n')
+        files_do_new();                /* Enter = new file             */
+    else
+        gui_key(&fil_panel, c);
+    draw_files();
+}
+
+/* ---- 0.30.0 Task Manager (tmr.tosr): live system snapshot ----
+ * The system-layer task manager: every number here is live kernel
+ * state - the thread table comes from the scheduler's own list, the
+ * memory gauge from pmm, the program layers from the exec subsystem
+ * (tosr registry + installed taex containers). Nothing is invented. */
+static gui_panel_t   tm_panel;
+static gui_widget_t *tm_wlist, *tm_wrefresh, *tm_wend;
+static bool          tm_built;
+static char          tm_gauge0[96], tm_gauge1[96], tm_gauge2[96],
+                     tm_status[96];
+static thread_info_t tm_thr[12];
+static unsigned      tm_thr_n;
+static char          tm_rows[12][64];
+
+static void tm_panel_build(void) {
+    if (tm_built)
+        return;
+    gui_panel_init(&tm_panel);
+    gui_rect_t r;
+    r = (gui_rect_t){ 0, 6, 540, 16 };
+    gui_add(&tm_panel, GUI_LABEL, r, "");
+    tm_panel.w[tm_panel.n - 1].text = tm_gauge0;
+    r = (gui_rect_t){ 0, 26, 540, 16 };
+    gui_add(&tm_panel, GUI_LABEL, r, "");
+    tm_panel.w[tm_panel.n - 1].text = tm_gauge1;
+    r = (gui_rect_t){ 0, 46, 540, 16 };
+    gui_add(&tm_panel, GUI_LABEL, r, "");
+    tm_panel.w[tm_panel.n - 1].text = tm_gauge2;
+    r = (gui_rect_t){ 0, 70, 540, 240 };
+    tm_wlist = gui_add(&tm_panel, GUI_LIST, r, 0);
+    r = (gui_rect_t){ 0, 318, 540, 16 };
+    gui_add(&tm_panel, GUI_LABEL, r, "");
+    tm_panel.w[tm_panel.n - 1].text = tm_status;
+    r = (gui_rect_t){ 0, 342, 110, 26 };
+    tm_wrefresh = gui_add(&tm_panel, GUI_BUTTON, r, "refresh");
+    r = (gui_rect_t){ 120, 342, 110, 26 };
+    tm_wend = gui_add(&tm_panel, GUI_BUTTON, r, "End Task");
+    tm_built = true;
+}
+
+static void tm_refresh(void) {
+    tm_panel_build();
+    tm_thr_n = threads_snapshot(tm_thr, 12);
+    for (unsigned i = 0; i < tm_thr_n; i++)
+        ksprintf(tm_rows[i], sizeof(tm_rows[i]),
+                 "%-4llu %-10s %-8s nice%+d cpu+%llums",
+                 (unsigned long long)tm_thr[i].id, tm_thr[i].name,
+                 tm_thr[i].state, (int)tm_thr[i].nice,
+                 (unsigned long long)tm_thr[i].cpu_time);
+    gui_list_set_rows(tm_wlist, tm_thr_n);
+    ksprintf(tm_gauge0, sizeof(tm_gauge0),
+             "uptime %llu ms - memory %llu/%llu frames free",
+             (unsigned long long)timer_ms(),
+             (unsigned long long)pmm_free_frames(),
+             (unsigned long long)pmm_total_frames());
+    ksprintf(tm_gauge1, sizeof(tm_gauge1),
+             "threads %u live, runnable %u, scheduler weight %llu",
+             (unsigned)thread_count(),
+             (unsigned)sched_runnable(),
+             (unsigned long long)sched_total_weight());
+    char apps[64];
+    unsigned ao = 0;
+    for (unsigned i = 0; i < 4; i++) {
+        const char *nm = exec_taex_name(i);
+        if (!nm)
+            continue;
+        int w = ksprintf(apps + ao, sizeof(apps) - ao, "%s%s",
+                         ao ? " " : "", nm);
+        if (w > 0)
+            ao += (unsigned)w;
+    }
+    ksprintf(tm_gauge2, sizeof(tm_gauge2),
+             "exec: tosr %u resident, taex %u installed %s",
+             exec_tosr_count(), exec_taex_count(),
+             ao ? apps : "(none)");
+    ksprintf(tm_status, sizeof(tm_status),
+             "tmr.tosr - live scheduler snapshot; refresh pulls it "
+             "again");
+}
+
+static void tm_click_body(uint32_t cx, uint32_t cy) {
+    gwin_t *g = &wins[WIN_TASKMGR];
+    uint32_t lx = cx - (g->x + 10), ly = cy - (g->y + 34);
+    gui_click(&tm_panel, lx, ly);
+    if (tm_wrefresh->armed) {
+        tm_wrefresh->armed = false;
+        tm_refresh();
+        draw_taskmgr();
+    }
+    if (tm_wend->armed) {
+        tm_wend->armed = false;
+        if (!tm_thr_n || tm_wlist->sel >= (long)tm_thr_n) {
+            kprintf("[tmr] end task: no row selected\n");
+        } else {
+            thread_info_t *ti = &tm_thr[tm_wlist->sel];
+            int r = thread_terminate(ti->id);
+            kprintf("[tmr] end task '%s' (tid %llu) -> %s\n",
+                    ti->name, (unsigned long long)ti->id,
+                    r == 0 ? "terminated"
+                           : (r == -3 ? "refused (kernel thread)"
+                                      : "refused"));
+        }
+        tm_refresh();
+        draw_taskmgr();
+    }
+}
+
+static void draw_taskmgr(void) {
+    gwin_t *g = &wins[WIN_TASKMGR];
+    if (!g->open || !tm_built)
+        return;
+    window(g->x, g->y, g->w, g->h, g->title);
+    uint32_t ox = g->x + 10, oy = g->y + 34;
+    for (uint32_t i = 0; i < tm_panel.n; i++) {
+        const gui_widget_t *w = &tm_panel.w[i];
+        if (w->hidden)
+            continue;
+        uint32_t x = ox + w->r.x, y = oy + w->r.y;
+        switch (w->kind) {
+        case GUI_LABEL:
+            gfx_text(x, y, w->text, col_dim);
+            break;
+        case GUI_LIST: {
+            gfx_frame(x, y, w->r.w, w->r.h, col_win_bg, col_win_border);
+            uint32_t row_h = w->r.h / 12;
+            for (uint32_t rrow = 0; rrow < w->rows && rrow < 12;
+                 rrow++) {
+                uint32_t ry = y + rrow * row_h;
+                if (rrow == w->sel)
+                    gfx_rect(x + 1, ry, w->r.w - 2, row_h,
+                             col_menu_hover);
+                gfx_text(x + 8, ry + 3, tm_rows[rrow], col_text);
+            }
+            break;
+        }
+        case GUI_BUTTON: {
+            uint32_t bg = w->armed ? col_accent : col_btn_bg;
+            gfx_rect(x, y, w->r.w, w->r.h, bg);
+            gfx_frame(x, y, w->r.w, w->r.h, bg, col_btn_border);
+            uint32_t tw = gfx_text_w(w->text);
+            gfx_text(x + (w->r.w - tw) / 2, y + 4, w->text,
+                     col_bar_fg);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+}
+
+static void draw_files(void) {
+    gwin_t *g = &wins[WIN_FILES];
+    if (!g->open || !fil_built)
+        return;
+    window(g->x, g->y, g->w, g->h, g->title);
+    uint32_t ox = g->x + 10, oy = g->y + 34;
+    for (uint32_t i = 0; i < fil_panel.n; i++) {
+        const gui_widget_t *w = &fil_panel.w[i];
+        if (w->hidden)
+            continue;
+        uint32_t x = ox + w->r.x, y = oy + w->r.y;
+        switch (w->kind) {
+        case GUI_LABEL:
+            gfx_text(x, y, w->text, col_dim);
+            break;
+        case GUI_LIST: {
+            gfx_frame(x, y, w->r.w, w->r.h, col_win_bg, col_win_border);
+            uint32_t row_h = w->r.h / 8;
+            for (uint32_t rrow = 0; rrow < w->rows && rrow < 8; rrow++) {
+                uint32_t ry = y + rrow * row_h;
+                if (rrow == w->sel)
+                    gfx_rect(x + 1, ry, w->r.w - 2, row_h,
+                             col_menu_hover);
+                /* 0.33.0: a gem32 icon per row - folder for dirs,
+                   doc for files */
+                uint32_t tx = x + 8;
+                if (rrow < fil_n) {
+                    int ii = fil_ents[rrow].is_dir
+                                 ? g32_idx_of("folder")
+                                 : g32_idx_of("doc");
+                    if (ii >= 0 && g32_ok[ii]) {
+                        g32_blit((int32_t)(x + 6), (int32_t)(ry + (row_h > G32_SMALL ? (row_h - G32_SMALL) / 2 : 1)),
+                                 G32_SMALL, g32_sm[ii]);
+                        tx = x + 6 + G32_SMALL + 6;
+                    }
+                }
+                gfx_text(tx, ry + 3, fil_row_buf[rrow], col_text);
+            }
+            break;
+        }
+        case GUI_TEXTLINE: {
+            gfx_rect(x, y, w->r.w, w->r.h, col_bar_bg);
+            gfx_frame(x, y, w->r.w, w->r.h, col_bar_bg,
+                      w->focus ? col_accent : col_btn_border);
+            if (w->len)
+                gfx_text(x + 6, y + 4, w->buf, col_text);
+            if (w->focus)
+                gfx_rect(x + 8 + gfx_text_w(w->buf), y + 3, 2,
+                         w->r.h - 6, col_cursor_line);
+            break;
+        }
+        case GUI_BUTTON: {
+            uint32_t bg = w->armed ? col_accent : col_btn_bg;
+            gfx_rect(x, y, w->r.w, w->r.h, bg);
+            gfx_frame(x, y, w->r.w, w->r.h, bg, col_btn_border);
+            uint32_t tw = gfx_text_w(w->text);
+            gfx_text(x + (w->r.w - tw) / 2, y + 4, w->text, col_bar_fg);
+            break;
+        }
+        }
+    }
+}
+
+/* ---- 0.28.0 Control Center: the roadmap's "control panel" ----
+ * Windows-style: a sidebar of categories (Home + 8 modules), a header
+ * card, and on Home a 2x4 grid of category cards with sub-lines, the
+ * layout of the reference screenshot. Every module shows live kernel
+ * state (pmm, rtc, store, trash, net, devtree) and the actionable
+ * ones carry real buttons: theme switch, live arp probe, trash purge,
+ * open Accounts/Files, reboot/shutdown via the same menu_action paths
+ * as the start menu. Sidebar + cards are hit-tested by hand; module
+ * buttons go through the gui toolkit panel per module. */
+enum { CC_HOME, CC_SYS, CC_USERS, CC_NET, CC_APPEAR, CC_HW, CC_CLOCK,
+       CC_STORE, CC_DM, CC_POWER, CC_COUNT };
+#define CC_LINES 10
+static gui_panel_t   cc_panels[CC_COUNT];  /* action buttons per module */
+static gui_widget_t *cc_b_refresh_sys, *cc_b_users, *cc_b_probe,
+                    *cc_b_theme[3], *cc_b_refresh_hw, *cc_b_refresh_clk,
+                    *cc_b_files, *cc_b_purge, *cc_b_reboot,
+                    *cc_b_shutdown;
+static gui_widget_t *cc_b_dm, *dm_wname, *cc_b_update, *cc_b_add,
+                    *cc_b_scan, *cc_b_refresh_dm;
+static char          cc_line[CC_COUNT][CC_LINES][96];
+static uint32_t      cc_line_n[CC_COUNT];
+static bool          cc_built;
+static uint16_t      cc_probe_seq;
+
+/* ---- device manager tree (0.29.0, skeleton from the 1HrL
+ * device_tree / devicemanager_gui reference: bus branches, leaf per
+ * device, selection, update/add/scan actions) ---- */
+enum { DM_B_ROOT, DM_B_PCI, DM_B_LEGACY, DM_B_INPUT, DM_B_USB,
+       DM_B_OTHER, DM_B_COUNT };
+#define DM_ROWS 22
+typedef struct {
+    char    label[72];
+    uint8_t depth;                 /* 0 root, 1 branch, 2 leaf         */
+    bool    branch;
+    uint8_t bid;                   /* owning branch (collapse state)   */
+    int     dev_idx;               /* devmgr index for update, else -1 */
+    int     drv_idx;               /* drvman index (unclaimed), else -1*/
+} dm_row_t;
+static dm_row_t dm_rows[DM_ROWS];
+static uint32_t dm_n;
+static int      dm_sel = -1;       /* selected row                     */
+static bool     dm_open[DM_B_COUNT] = { true, true, true, true, true,
+                                        true };
+static char         dm_name_buf[24];
+static char         dm_stub_name[4][16];
+static driver_t     dm_stub[4];
+static unsigned     dm_stub_n;
+static int          cc_hw_budget;  /* devtree line cap for CC_HW       */
+
+/* dm_* helpers are declared at the top of the file */
+
+static const char *cc_sidebar[CC_COUNT] = {
+    "Home", "System", "Accounts", "Network", "Appearance",
+    "Hardware", "Clock", "Storage", "Devices", "Power"
+};
+/* 0.33.0: one gem32 icon per module - sidebar and home cards */
+static const char *cc_icon_name[CC_COUNT] = {
+    "prog", "sec", "users", "globe", "theme",
+    "speaker", "clockr", "drive", "dev", "power"
+};
+
+static const uint32_t cc_chip[CC_COUNT] = {
+    0x4a90d9, 0xd94a4a, 0xd9a44a, 0x4ad97f, 0xb44ad9,
+    0x4ab4d9, 0xd9d24a, 0x7fd94a, 0x4ad9b4, 0xd94a7f
+};
+static const char *cc_titles[CC_COUNT] = {
+    "", "System and Security", "User Accounts",
+    "Network and Internet", "Appearance and Personalization",
+    "Hardware and Sound", "Clock and Region", "Storage",
+    "Device Manager", "Power"
+};
+static const char *cc_sub[CC_COUNT] = {
+    "",
+    "review your computer's status, security and memory",
+    "change account type, manage another account, passwords",
+    "view network status, gateway mac, live arp probe",
+    "change the theme, resolution and window chrome",
+    "devices on the bus, device tree, drivers attached",
+    "the rtc readout, unix seconds, system uptime",
+    "disk usage and entries, trash bin, files window",
+    "drivers as a tree - add, update, scan for changes",
+    "reboot the machine, acpi shutdown, power state"
+};
+/* the Home grid keeps 8 cards; CC_DM opens from the Hardware card's
+ * button and the sidebar row */
+static const int cc_card_mod[8] = {
+    CC_SYS, CC_USERS, CC_NET, CC_APPEAR,
+    CC_HW, CC_CLOCK, CC_STORE, CC_POWER
+};
+/* card sub-lines on the Home grid (3 per card, image style) */
+static const char *cc_card_sub[CC_COUNT - 1][3] = {
+    { "review your computer's status", "ed25519 + sha256 verified",
+      "tfsec signs every binary" },
+    { "change account type", "manage another account",
+      "set or change passwords" },
+    { "view network status", "gateway and counters",
+      "probe the link live" },
+    { "change the theme", "resolution 1024x768x32",
+      "pointer and windows" },
+    { "devices on the pci bus", "device tree dump",
+      "drivers attached" },
+    { "the rtc readout", "unix seconds now", "system uptime" },
+    { "disk usage and entries", "trash bin", "open the files window" },
+    { "reboot the machine", "acpi shutdown", "power state" },
+};
+
+static void draw_control(void);
+static void control_panel_build(void);
+static void cc_module_refresh(int m);
+static void control_click_body(uint32_t cx, uint32_t cy);
+static void control_open_module(int m) {
+    if (m < 0 || m >= CC_COUNT || m == cc_mod)
+        return;
+    cc_mod = m;
+    if (m == CC_DM) {
+        dm_rebuild();                  /* fresh registry snapshot       */
+        /* the name field takes the keys (Enter = add driver)        */
+        gui_panel_t *dp = &cc_panels[CC_DM];
+        dp->focus = -1;
+        for (uint32_t i = 0; i < dp->n; i++) {
+            dp->w[i].focus = &dp->w[i] == dm_wname;
+            if (dp->w[i].focus)
+                dp->focus = (int)i;
+        }
+    } else
+        cc_module_refresh(m);
+    kprintf("[gem] control: module '%s' opened\n",
+            cc_titles[m][0] ? cc_titles[m] : "Home");
+}
+
+static void control_panel_build(void) {
+    if (cc_built)
+        return;
+    gui_rect_t r;
+    for (int m = 0; m < CC_COUNT; m++)
+        gui_panel_init(&cc_panels[m]);
+    r = (gui_rect_t){ 196, 596, 120, 26 };
+    cc_b_refresh_sys = gui_add(&cc_panels[CC_SYS], GUI_BUTTON, r,
+                               "refresh");
+    r = (gui_rect_t){ 196, 596, 190, 26 };
+    cc_b_users = gui_add(&cc_panels[CC_USERS], GUI_BUTTON, r,
+                         "open the accounts window");
+    r = (gui_rect_t){ 196, 596, 160, 26 };
+    cc_b_probe = gui_add(&cc_panels[CC_NET], GUI_BUTTON, r,
+                         "arp probe now");
+    r = (gui_rect_t){ 196, 596, 100, 26 };
+    cc_b_theme[0] = gui_add(&cc_panels[CC_APPEAR], GUI_BUTTON, r,
+                            "light");
+    r = (gui_rect_t){ 306, 596, 100, 26 };
+    cc_b_theme[1] = gui_add(&cc_panels[CC_APPEAR], GUI_BUTTON, r,
+                            "dark");
+    r = (gui_rect_t){ 416, 596, 120, 26 };
+    cc_b_theme[2] = gui_add(&cc_panels[CC_APPEAR], GUI_BUTTON, r,
+                            "contrast");
+    r = (gui_rect_t){ 196, 596, 120, 26 };
+    cc_b_refresh_hw = gui_add(&cc_panels[CC_HW], GUI_BUTTON, r,
+                              "refresh");
+    r = (gui_rect_t){ 326, 596, 180, 26 };
+    cc_b_dm = gui_add(&cc_panels[CC_HW], GUI_BUTTON, r,
+                      "open device manager");
+    r = (gui_rect_t){ 196, 596, 120, 26 };
+    cc_b_refresh_clk = gui_add(&cc_panels[CC_CLOCK], GUI_BUTTON, r,
+                               "refresh");
+    r = (gui_rect_t){ 196, 596, 130, 26 };
+    cc_b_files = gui_add(&cc_panels[CC_STORE], GUI_BUTTON, r,
+                         "open files");
+    r = (gui_rect_t){ 336, 596, 140, 26 };
+    cc_b_purge = gui_add(&cc_panels[CC_STORE], GUI_BUTTON, r,
+                         "empty the trash");
+    r = (gui_rect_t){ 196, 596, 120, 26 };
+    cc_b_reboot = gui_add(&cc_panels[CC_POWER], GUI_BUTTON, r,
+                          "reboot");
+    r = (gui_rect_t){ 326, 596, 120, 26 };
+    cc_b_shutdown = gui_add(&cc_panels[CC_POWER], GUI_BUTTON, r,
+                            "shutdown");
+    /* device manager: name field + the four actions */
+    r = (gui_rect_t){ 196, 592, 150, 24 };
+    dm_wname = gui_add(&cc_panels[CC_DM], GUI_TEXTLINE, r, 0);
+    gui_textline_buf(dm_wname, dm_name_buf, sizeof(dm_name_buf), false);
+    r = (gui_rect_t){ 356, 592, 110, 24 };
+    cc_b_update = gui_add(&cc_panels[CC_DM], GUI_BUTTON, r,
+                          "update driver");
+    r = (gui_rect_t){ 476, 592, 100, 24 };
+    cc_b_add = gui_add(&cc_panels[CC_DM], GUI_BUTTON, r, "add driver");
+    r = (gui_rect_t){ 586, 592, 110, 24 };
+    cc_b_scan = gui_add(&cc_panels[CC_DM], GUI_BUTTON, r,
+                        "scan changes");
+    r = (gui_rect_t){ 706, 592, 80, 24 };
+    cc_b_refresh_dm = gui_add(&cc_panels[CC_DM], GUI_BUTTON, r,
+                              "refresh");
+    cc_mod = CC_HOME;
+    cc_built = true;
+}
+
+static void dm_push(uint8_t depth, bool branch, uint8_t bid,
+                    int dev, int drv, const char *text) {
+    if (dm_n >= DM_ROWS)
+        return;
+    dm_row_t *r = &dm_rows[dm_n++];
+    ksprintf(r->label, sizeof(r->label), "%s", text);
+    r->depth = depth;
+    r->branch = branch;
+    r->bid = bid;
+    r->dev_idx = dev;
+    r->drv_idx = drv;
+}
+
+/* rebuild the rows from the live registries (drvman + devmgr) */
+static void dm_rebuild(void) {
+    char b[80];
+    dm_n = 0;
+    dm_sel = -1;
+    dm_push(0, true, DM_B_ROOT, -1, -1, "TavrixOS hardware");
+    unsigned pci_n = 0;
+    for (unsigned i = 0; i < devmgr_count(); i++)
+        if (devmgr_at(i) && devmgr_at(i)->bus == BUS_PCI)
+            pci_n++;
+    ksprintf(b, sizeof(b), "PCI bus (%u device(s))", pci_n);
+    dm_push(1, true, DM_B_PCI, -1, -1, b);
+    for (unsigned i = 0; i < devmgr_count(); i++) {
+        device_t *d = devmgr_at(i);
+        if (!d || d->bus != BUS_PCI)
+            continue;
+        ksprintf(b, sizeof(b),
+                 "pci %02u.%u %04x:%04x '%s' - drv %s, %s",
+                 d->slot, d->func, d->vid, d->did, d->name,
+                 d->drv ? d->drv->name : "none",
+                 d->active ? "active"
+                           : (d->drv ? "claimed" : "unclaimed"));
+        dm_push(2, false, DM_B_PCI, (int)i, -1, b);
+    }
+    unsigned leg_n = 0;
+    for (unsigned i = 0; i < devmgr_count(); i++)
+        if (devmgr_at(i) && devmgr_at(i)->bus == BUS_LEGACY)
+            leg_n++;
+    ksprintf(b, sizeof(b), "Legacy / ISA (%u)", leg_n);
+    dm_push(1, true, DM_B_LEGACY, -1, -1, b);
+    for (unsigned i = 0; i < devmgr_count(); i++) {
+        device_t *d = devmgr_at(i);
+        if (!d || d->bus != BUS_LEGACY)
+            continue;
+        ksprintf(b, sizeof(b), "%s - %s, drv %s, %s",
+                 d->name, d->desc, d->drv ? d->drv->name : "none",
+                 d->active ? "active" : "inactive");
+        dm_push(2, false, DM_B_LEGACY, (int)i, -1, b);
+    }
+    dm_push(1, true, DM_B_INPUT, -1, -1, "Input (i8042 legacy)");
+    dm_push(2, false, DM_B_INPUT, -1, -1,
+            "keyboard - irq 1, io layer");
+    dm_push(2, false, DM_B_INPUT, -1, -1,
+            "ps/2 mouse - irq 12, gem live");
+    dm_push(1, true, DM_B_USB, -1, -1, "USB / video capture");
+    int uvc_idx = -1;
+    for (unsigned i = 0; i < drvman_count(); i++) {
+        driver_t *m = drvman_driver_at(i);
+        if (m && m->name && !strcmp(m->name, "uvc"))
+            uvc_idx = (int)i;
+    }
+    ksprintf(b, sizeof(b),
+             "webcam (uvc v%s) - registered, no device on bus",
+             drv_uvc.mod_ver);
+    dm_push(2, false, DM_B_USB, -1, uvc_idx, b);
+    unsigned un = 0;
+    for (unsigned i = 0; i < drvman_count(); i++) {
+        driver_t *m = drvman_driver_at(i);
+        if (!m)
+            continue;
+        bool used = false;
+        for (unsigned j = 0; j < devmgr_count(); j++)
+            if (devmgr_at(j) && devmgr_at(j)->drv == m)
+                used = true;
+        if (!used)
+            un++;
+    }
+    ksprintf(b, sizeof(b), "Other registered drivers (%u)", un);
+    dm_push(1, true, DM_B_OTHER, -1, -1, b);
+    for (unsigned i = 0; i < drvman_count(); i++) {
+        driver_t *m = drvman_driver_at(i);
+        if (!m)
+            continue;
+        bool used = false;
+        for (unsigned j = 0; j < devmgr_count(); j++)
+            if (devmgr_at(j) && devmgr_at(j)->drv == m)
+                used = true;
+        if (used)
+            continue;
+        ksprintf(b, sizeof(b), "drv '%s' v%s - %s", m->name,
+                 m->mod_ver ? m->mod_ver : "-", m->desc);
+        dm_push(2, false, DM_B_OTHER, -1, (int)i, b);
+    }
+}
+
+static uint32_t dm_visible_count(void) {
+    uint32_t v = 0;
+    for (uint32_t i = 0; i < dm_n; i++)
+        if (!(dm_rows[i].depth == 2 && !dm_open[dm_rows[i].bid]))
+            v++;
+    return v;
+}
+
+static int dm_visible_row(uint32_t v) {
+    uint32_t seen = 0;
+    for (uint32_t i = 0; i < dm_n; i++) {
+        if (dm_rows[i].depth == 2 && !dm_open[dm_rows[i].bid])
+            continue;
+        if (seen == v)
+            return (int)i;
+        seen++;
+    }
+    return -1;
+}
+
+/* user-added stub drivers: registered for real, claim nothing */
+static bool dm_stub_probe(device_t *d) {
+    (void)d;
+    return false;                      /* honest: claims no hardware   */
+}
+
+static bool dm_stub_start(device_t *d) {
+    kprintf("[drv] stub driver started on '%s'\n", d->name);
+    return true;
+}
+
+static void dm_do_add(void) {
+    const char *nm = gui_textline_text(dm_wname);
+    if (!nm[0]) {
+        kprintf("[gem] dm: add driver - type a name first\n");
+        return;
+    }
+    size_t len = 0;
+    for (size_t i = 0; nm[i]; i++) {
+        char c = nm[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '-';
+        if (!ok || i >= 11) {
+            kprintf("[gem] dm: '%s' - letters/digits/dash, max 12\n",
+                    nm);
+            return;
+        }
+        len = i + 1;
+    }
+    (void)len;
+    if (dm_stub_n >= 4) {
+        kprintf("[gem] dm: stub slots full (4)\n");
+        return;
+    }
+    unsigned before = drvman_count();
+    driver_t *d = &dm_stub[dm_stub_n];
+    size_t k = 0;
+    for (; nm[k] && k < 12; k++)
+        dm_stub_name[dm_stub_n][k] = nm[k];
+    dm_stub_name[dm_stub_n][k] = 0;
+    d->name = dm_stub_name[dm_stub_n];
+    d->desc = "user-added stub (device manager)";
+    d->class = DCLASS_OTHER;
+    d->bus = BUS_LEGACY;
+    d->probe = dm_stub_probe;
+    d->start = dm_stub_start;
+    d->stop = 0;
+    d->mod_ver = "0.29.0";
+    d->mod_deps = 0;
+    drvman_register(d);
+    if (drvman_count() > before) {
+        kprintf("[gem] dm: driver '%s' registered (stub, claims "
+                "nothing)\n", nm);
+        dm_stub_n++;
+    } else
+        kprintf("[gem] dm: driver '%s' refused - registry full\n",
+                nm);
+    gui_textline_clear(dm_wname);
+    dm_rebuild();
+}
+
+static void dm_do_update(void) {
+    if (dm_sel < 0 || (uint32_t)dm_sel >= dm_n) {
+        kprintf("[gem] dm: update - no row selected\n");
+        return;
+    }
+    dm_row_t *r = &dm_rows[dm_sel];
+    if (r->branch) {
+        kprintf("[gem] dm: that row is a branch - select a device "
+                "leaf\n");
+        return;
+    }
+    if (r->dev_idx >= 0) {
+        device_t *d = devmgr_at((unsigned)r->dev_idx);
+        if (d && d->drv) {
+            bool ok = d->drv->probe(d) && d->drv->start(d);
+            d->active = ok;
+            kprintf("[gem] dm: update '%s' -> driver '%s' re-probe: "
+                    "%s\n", d->name, d->drv->name,
+                    ok ? "ok, active" : "failed");
+            dm_rebuild();
+            return;
+        }
+        kprintf("[gem] dm: '%s' is unclaimed - nothing to update\n",
+                d ? d->name : "?");
+        return;
+    }
+    if (r->drv_idx >= 0) {
+        driver_t *m = drvman_driver_at((unsigned)r->drv_idx);
+        kprintf("[gem] dm: '%s' v%s has no device yet - waiting for "
+                "hardware (probe honest)\n", m->name,
+                m->mod_ver ? m->mod_ver : "-");
+        return;
+    }
+    kprintf("[gem] dm: io-owned row - managed by the io layer, no "
+            "driver file\n");
+}
+
+static void dm_do_scan(void) {
+    kprintf("[gem] dm: scan - %u device(s), %u driver(s), %u "
+            "attached, blk %u\n", devmgr_count(), drvman_count(),
+            drvman_attached(), blk_count());
+    cc_module_refresh(CC_HW);
+    dm_rebuild();
+}
+
+static void cc_devtree_line(const char *text) {
+    int m = CC_HW;
+    if (cc_hw_budget > 0 && cc_line_n[m] < CC_LINES) {
+        cc_hw_budget--;
+        ksprintf(cc_line[m][cc_line_n[m]], 96, "%s", text);
+        cc_line_n[m]++;
+    }
+}
+
+static void cc_module_refresh(int m) {
+    if (m <= CC_HOME || m >= CC_COUNT)
+        return;
+    cc_line_n[m] = 0;
+    if (m == CC_SYS) {
+        ksprintf(cc_line[m][0], 96, "kernel: TavrixOS %s (x86-64) "
+                 "modular", TAVRIX_VERSION);
+        ksprintf(cc_line[m][1], 96, "cpu: %s - 2 cores",
+                 cpu_info()->brand);
+        ksprintf(cc_line[m][2], 96, "memory: %llu/%llu frames free",
+                 (unsigned long long)pmm_free_frames(),
+                 (unsigned long long)pmm_total_frames());
+        ksprintf(cc_line[m][3], 96, "uptime: %u.%u s",
+                 timer_ms() / 1000, (timer_ms() % 1000) / 100);
+        ksprintf(cc_line[m][4], 96, "security: sha256/sha512 + hmac "
+                 "+ ed25519 ready");
+        ksprintf(cc_line[m][5], 96, "tfsec: per-binary signatures "
+                 "verified at boot");
+        cc_line_n[m] = 6;
+    } else if (m == CC_USERS) {
+        const user_account_t *t = get_all_users_list();
+        uint32_t n = user_count();
+        ksprintf(cc_line[m][0], 96, "accounts: %u registered", n);
+        for (uint32_t i = 0; i < n && cc_line_n[m] < 6; i++) {
+            cc_line_n[m]++;
+            ksprintf(cc_line[m][cc_line_n[m]], 96,
+                     "   uid %u '%s' (%s)%s", t[i].uid, t[i].username,
+                     user_type_str(t[i].type),
+                     t[i].has_pw ? " - pw set" : "");
+        }
+        const login_t *ses = login_current();
+        ksprintf(cc_line[m][cc_line_n[m]++], 96, "session: '%s' (%s)",
+                 ses ? ses->name : "-", ses ? user_type_str(ses->type)
+                                            : "-");
+        ksprintf(cc_line[m][cc_line_n[m]++], 96, "the accounts window "
+                 "adds, deletes and sets passwords");
+    } else if (m == CC_NET) {
+        uint8_t mac[6];
+        net_gw_mac(mac);
+        ksprintf(cc_line[m][0], 96, "link: e1000 up (qemu slirp)");
+        ksprintf(cc_line[m][1], 96, "gateway mac: %02x:%02x:%02x:%02x:"
+                 "%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4],
+                 mac[5]);
+        ksprintf(cc_line[m][2], 96, "gateway resolved: %s",
+                 net_gw_resolved() ? "yes (arp cache)" : "no");
+        ksprintf(cc_line[m][3], 96, "arp probe: click the button for "
+                 "a live round trip");
+        cc_line_n[m] = 4;
+    } else if (m == CC_APPEAR) {
+        ksprintf(cc_line[m][0], 96, "theme: %d (0 light, 1 dark, "
+                 "2 contrast)", theme);
+        ksprintf(cc_line[m][1], 96, "resolution: 1024x768x32 (bochs "
+                 "dispi, lfb)");
+        ksprintf(cc_line[m][2], 96, "windows: drag, min/max/restore, "
+                 "z-order, start menu");
+        cc_line_n[m] = 3;
+    } else if (m == CC_HW) {
+        ksprintf(cc_line[m][cc_line_n[m]++], 96,
+                 "drivers: %u registered, %u/%u device(s) attached - "
+                 "device manager has the tree", drvman_count(),
+                 drvman_attached(), devmgr_count());
+        uint32_t brd = 0, bwr = 0;
+        blk_stats(&brd, &bwr);
+        ksprintf(cc_line[m][cc_line_n[m]++], 96,
+                 "block: %u device(s), r+%u w+%u, capacity %u sectors",
+                 blk_count(), brd, bwr, blk_sectors(0));
+        ksprintf(cc_line[m][cc_line_n[m]++], 96, "device tree:");
+        cc_hw_budget = CC_LINES - cc_line_n[m];
+        devtree_dump(cc_devtree_line);
+    } else if (m == CC_CLOCK) {
+        rtc_time_t t;
+        time_read_rtc(&t);
+        ksprintf(cc_line[m][0], 96, "rtc: %04u-%02u-%02u "
+                 "%02u:%02u:%02u", t.year, t.month, t.day, t.hour,
+                 t.minute, t.second);
+        ksprintf(cc_line[m][1], 96, "unix now: %llu s",
+                 (unsigned long long)time_unix_now());
+        ksprintf(cc_line[m][2], 96, "uptime: %u s", timer_ms() / 1000);
+        ksprintf(cc_line[m][3], 96, "clock: hpet monotonic, lapic "
+                 "periodic 1000 hz");
+        cc_line_n[m] = 4;
+    } else if (m == CC_STORE) {
+        ksprintf(cc_line[m][0], 96, "backend: %s", store_backend());
+        ksprintf(cc_line[m][1], 96, "entries: %u, used bytes: %u",
+                 store_count(), store_used_bytes());
+        ksprintf(cc_line[m][2], 96, "trash: %u item(s)",
+                 store_trash_count());
+        ksprintf(cc_line[m][3], 96, "persistent disk: %s",
+                 store_disk() ? "ata0, 131072 sectors" : "none (ram)");
+        cc_line_n[m] = 4;
+    } else if (m == CC_POWER) {
+        ksprintf(cc_line[m][0], 96, "acpi FACP ready - shutdown goes "
+                 "to S5");
+        ksprintf(cc_line[m][1], 96, "reboot: acpi reset or the 8042 "
+                 "controller");
+        ksprintf(cc_line[m][2], 96, "suspend: S0 (S3 needs AML "
+                 "SLP_TYP - not supported)");
+        ksprintf(cc_line[m][3], 96, "buttons use the same power paths "
+                 "as the start menu");
+        cc_line_n[m] = 4;
+    }
+}
+
+static void control_click_body(uint32_t cx, uint32_t cy) {
+    gwin_t *g = &wins[WIN_CONTROL];
+    uint32_t lx = cx - (g->x + 10), ly = cy - (g->y + 34);
+    /* sidebar rows: Home + 8 modules */
+    if (lx >= 8 && lx <= 184 && ly >= 6 && ly < 6 + CC_COUNT * 30) {
+        control_open_module((int)((ly - 6) / 30));
+        draw_control();
+        return;
+    }
+    if (cc_mod == CC_HOME) {
+        /* 2x4 category cards */
+        for (int i = 0; i < 8; i++) {
+            uint32_t cxx = 196 + (i % 2) * 358;
+            uint32_t cyy = 78 + (i / 2) * 138;
+            if (lx >= cxx && lx < cxx + 348 && ly >= cyy &&
+                ly < cyy + 128) {
+                control_open_module(cc_card_mod[i]);
+                draw_control();
+                return;
+            }
+        }
+        return;
+    }
+    if (cc_mod == CC_DM) {
+        /* tree rows: branch toggles, leaf selection */
+        uint32_t vn = dm_visible_count();
+        if (lx >= 196 && lx <= 912 && ly >= 56 &&
+            ly < 56 + vn * 24) {
+            int ri = dm_visible_row((uint32_t)((ly - 56) / 24));
+            if (ri >= 0) {
+                if (dm_rows[ri].branch)
+                    dm_open[dm_rows[ri].bid] =
+                        !dm_open[dm_rows[ri].bid];
+                else
+                    dm_sel = ri;
+                draw_control();
+            }
+            return;
+        }
+        gui_click(&cc_panels[CC_DM], lx, ly);
+        bool act = false;
+        if (cc_b_update->armed) {
+            cc_b_update->armed = false;
+            dm_do_update();
+            act = true;
+        }
+        if (cc_b_add->armed) {
+            cc_b_add->armed = false;
+            dm_do_add();
+            act = true;
+        }
+        if (cc_b_scan->armed) {
+            cc_b_scan->armed = false;
+            dm_do_scan();
+            act = true;
+        }
+        if (cc_b_refresh_dm->armed) {
+            cc_b_refresh_dm->armed = false;
+            dm_rebuild();
+            act = true;
+        }
+        if (act)
+            draw_control();
+        return;
+    }
+    /* module view: the buttons of the active panel */
+    gui_click(&cc_panels[cc_mod], lx, ly);
+    bool act = false;
+    if (cc_mod == CC_SYS && cc_b_refresh_sys->armed) {
+        cc_b_refresh_sys->armed = false;
+        cc_module_refresh(CC_SYS);
+        act = true;
+    }
+    if (cc_mod == CC_USERS && cc_b_users->armed) {
+        cc_b_users->armed = false;
+        win_toggle(WIN_ACCOUNTS);
+        act = true;
+    }
+    if (cc_mod == CC_NET && cc_b_probe->armed) {
+        cc_b_probe->armed = false;
+        long rtt = net_gw_ping(600, ++cc_probe_seq);
+        ksprintf(cc_line[CC_NET][3], 96, "arp probe: rtt %ld ms "
+                 "(seq %u)", rtt, cc_probe_seq);
+        kprintf("[gem] control: arp probe rtt %ld ms\n", rtt);
+        act = true;
+    }
+    if (cc_mod == CC_APPEAR) {
+        for (int th = 0; th < 3; th++)
+            if (cc_b_theme[th]->armed) {
+                cc_b_theme[th]->armed = false;
+                theme = th;
+                kprintf("[gem] theme -> %d\n", theme);
+                gem_desktop_repaint();
+                cc_module_refresh(CC_APPEAR);
+                act = true;
+            }
+    }
+    if (cc_mod == CC_HW && cc_b_refresh_hw->armed) {
+        cc_b_refresh_hw->armed = false;
+        cc_module_refresh(CC_HW);
+        act = true;
+    }
+    if (cc_mod == CC_HW && cc_b_dm->armed) {
+        cc_b_dm->armed = false;
+        control_open_module(CC_DM);
+        act = true;
+    }
+    if (cc_mod == CC_CLOCK && cc_b_refresh_clk->armed) {
+        cc_b_refresh_clk->armed = false;
+        cc_module_refresh(CC_CLOCK);
+        act = true;
+    }
+    if (cc_mod == CC_STORE) {
+        if (cc_b_files->armed) {
+            cc_b_files->armed = false;
+            win_toggle(WIN_FILES);
+            act = true;
+        }
+        if (cc_b_purge->armed) {
+            cc_b_purge->armed = false;
+            kprintf("[gem] control: trash purge -> %s\n",
+                    store_trash_purge() ? "ok" : "empty/failed");
+            cc_module_refresh(CC_STORE);
+            act = true;
+        }
+    }
+    if (cc_mod == CC_POWER) {
+        if (cc_b_reboot->armed) {
+            cc_b_reboot->armed = false;
+            menu_action(MI_REBOOT);    /* never returns              */
+        }
+        if (cc_b_shutdown->armed) {
+            cc_b_shutdown->armed = false;
+            menu_action(MI_SHUTDOWN);  /* never returns              */
+        }
+    }
+    if (act)
+        draw_control();
+}
+
+/* keyboard into the control center: types into the focused field;
+ * Enter in the Device Manager submits the add-driver form */
+static void control_key(char c) {
+    if (cc_mod == CC_DM && (c == '\r' || c == '\n')) {
+        dm_do_add();
+        draw_control();
+        return;
+    }
+    gui_key(&cc_panels[cc_mod], c);
+    draw_control();
+}
+
+static void draw_control(void) {
+    gwin_t *g = &wins[WIN_CONTROL];
+    if (!g->open || !cc_built)
+        return;
+    window(g->x, g->y, g->w, g->h, g->title);
+    uint32_t ox = g->x + 10, oy = g->y + 34;
+    /* sidebar */
+    for (int m = 0; m < CC_COUNT; m++) {
+        uint32_t ry = oy + 6 + m * 30;
+        if (m == cc_mod)
+            gfx_rect(ox + 8, ry, 176, 30, col_menu_hover);
+        {
+            int ii = g32_idx_of(cc_icon_name[m]);
+            if (ii >= 0 && g32_ok[ii])
+                g32_blit(ox + 14, ry + 6, G32_SMALL, g32_sm[ii]);
+            else
+                gfx_rect(ox + 16, ry + 9, 12, 12, cc_chip[m]);
+        }
+        gfx_text(ox + 38, ry + 7, cc_sidebar[m],
+                 m == cc_mod ? col_text : col_dim);
+    }
+    /* sidebar/main divider */
+    gfx_rect(ox + 190, oy + 6, 2, CC_COUNT * 30 + 20, col_win_border);
+    if (cc_mod == CC_HOME) {
+        /* header card */
+        gfx_rect(ox + 196, oy + 6, 716, 64, col_win_bg);
+        gfx_frame(ox + 196, oy + 6, 716, 64, col_win_bg,
+                  col_win_border);
+        gfx_text(ox + 212, oy + 18, "Control Panel", col_text);
+        gfx_text(ox + 212, oy + 42, "adjust your computer settings "
+                 "and customize your experience", col_dim);
+        /* 2x4 category cards */
+        for (int i = 0; i < 8; i++) {
+            int m = cc_card_mod[i];
+            uint32_t cxx = ox + 196 + (i % 2) * 358;
+            uint32_t cyy = oy + 78 + (i / 2) * 138;
+            gfx_rect(cxx, cyy, 348, 128, col_win_bg);
+            gfx_frame(cxx, cyy, 348, 128, col_win_bg, col_win_border);
+            {
+                int ii = g32_idx_of(cc_icon_name[m]);
+                if (ii >= 0 && g32_ok[ii])
+                    g32_blit(cxx + 11, cyy + 11, G32_SZ, g32_px[ii]);
+                else
+                    gfx_rect(cxx + 14, cyy + 14, 26, 26, cc_chip[m]);
+            }
+            gfx_text(cxx + 52, cyy + 18, cc_titles[m], col_text);
+            for (int k = 0; k < 3; k++)
+                gfx_text(cxx + 52, cyy + 48 + k * 24,
+                         cc_card_sub[i][k], col_dim);
+        }
+        return;
+    }
+    /* module view: header + data lines + buttons */
+    gfx_text(ox + 196, oy + 10, cc_titles[cc_mod], col_text);
+    gfx_text(ox + 196, oy + 32, cc_sub[cc_mod], col_dim);
+    if (cc_mod == CC_DM) {
+        for (uint32_t v = 0; v < dm_visible_count(); v++) {
+            int ri = dm_visible_row(v);
+            if (ri < 0)
+                break;
+            dm_row_t *r = &dm_rows[ri];
+            uint32_t y = oy + 56 + v * 24;
+            uint32_t x = ox + 196 + r->depth * 18;
+            if ((int)ri == dm_sel)
+                gfx_rect(ox + 196, y, 716, 24, col_menu_hover);
+            if (r->branch) {
+                gfx_rect(x, y + 5, 14, 14, col_win_bg);
+                gfx_frame(x, y + 5, 14, 14, col_win_bg,
+                          col_btn_border);
+                gfx_text(x + 4, y + 5,
+                         dm_open[r->bid] ? "-" : "+", col_text);
+            } else
+                gfx_rect(x + 2, y + 8, 10, 10, cc_chip[CC_DM]);
+            gfx_text(x + 24, y + 4, r->label, col_text);
+        }
+    } else
+        for (uint32_t i = 0; i < cc_line_n[cc_mod] && i < CC_LINES;
+             i++)
+            gfx_text(ox + 196, oy + 60 + i * 26, cc_line[cc_mod][i],
+                     col_text);
+    const gui_panel_t *p = &cc_panels[cc_mod];
+    for (uint32_t i = 0; i < p->n; i++) {
+        const gui_widget_t *w = &p->w[i];
+        if (w->hidden)
+            continue;
+        uint32_t x = ox + w->r.x, y = oy + w->r.y;
+        if (w->kind == GUI_BUTTON) {
+            uint32_t bg = w->armed ? col_accent : col_btn_bg;
+            gfx_rect(x, y, w->r.w, w->r.h, bg);
+            gfx_frame(x, y, w->r.w, w->r.h, bg, col_btn_border);
+            uint32_t tw = gfx_text_w(w->text);
+            gfx_text(x + (w->r.w - tw) / 2, y + 4, w->text,
+                     col_bar_fg);
+        } else if (w->kind == GUI_LABEL)
+            gfx_text(x, y, w->text, col_dim);
+    }
 }
 
 /* ---- refresh thread ---- */
@@ -1231,6 +3147,21 @@ static void gem_thread(void *arg) {
         while (key_tail != key_head) {
             char c = key_q[key_tail & (sizeof(key_q) - 1)];
             key_tail++;
+            if ((wins[WIN_ACCOUNTS].open || wins[WIN_FILES].open ||
+                 wins[WIN_CONTROL].open) && !wins[WIN_SHELL].open) {
+                if (wins[WIN_ACCOUNTS].open)
+                    accounts_key(c);       /* forms first: keys type    */
+                else if (wins[WIN_FILES].open)
+                    files_key(c);
+                else
+                    control_key(c);
+                if (menu_open) {
+                    cursor_erase();
+                    draw_menu();
+                    cursor_paint();
+                }
+                continue;
+            }
             if (!wins[WIN_SHELL].open) {
                 bool shortcut = true;
                 if (c == 's')
@@ -1239,6 +3170,12 @@ static void gem_thread(void *arg) {
                     win_toggle(WIN_TESTS);
                 else if (c == 'a')
                     win_toggle(WIN_ABOUT);
+                else if (c == 'u')
+                    win_toggle(WIN_ACCOUNTS);
+                else if (c == 'f')
+                    win_toggle(WIN_FILES);
+                else if (c == 'c')
+                    win_toggle(WIN_CONTROL);
                 else if (c == 'g') {
                     theme = (theme + 1) % 3;
                     kprintf("[gem] theme -> %d\n", theme);
@@ -1382,17 +3319,56 @@ static char     wel_name[USER_NAME_MAX];
 static char     wel_type[12];
 
 static bool welcome_hit(uint32_t cx, uint32_t cy) {
-    uint32_t dx = cx > wel_av_x ? cx - wel_av_x : wel_av_x - cx;
-    uint32_t dy = cy > wel_av_y ? cy - wel_av_y : wel_av_y - cy;
-    return dx <= 60 && dy <= 64;       /* generous around the sprite    */
+    return welcome_row_at(cx, cy) >= 0;    /* any account row            */
 }
 
-static void disc_fill(int cx, int cy, int r, uint32_t col) {
-    for (int dy = -r; dy <= r; dy++)
-        for (int dx = -r; dx <= r; dx++)
-            if (dx * dx + dy * dy <= r * r)
-                gfx_rect((uint32_t)(cx + dx), (uint32_t)(cy + dy), 1, 1,
-                         col);
+
+/* ---- 0.27.0 account picker ----
+ * The welcome card lists every registry account (the OS install owner
+ * first - it is the admin). A row click or the 1..n keys pick, Enter
+ * signs in; an account with has_pw opens the password field (dots,
+ * three tries), and 'r' or a third wrong try opens the recovery card:
+ * the math question the account got when its password was set. Right
+ * answer -> the password is cleared and the picker returns. The auto
+ * sign-in timeout only applies to the untouched default picker state
+ * so headless boots still complete; gated states never time out. */
+enum { WP_PICK, WP_PASSWORD, WP_RECOVERY };
+#define WEL_ROW_H    24
+#define WEL_ROWS_TOP 20
+static uint32_t wel_uid;            /* the account the card offers      */
+static uint32_t wel_sel;            /* highlighted registry row         */
+static int      wel_state = WP_PICK;
+static char     wel_pw_buf[32];
+static uint32_t wel_pw_len;
+static uint32_t wel_pw_tries;
+static char     wel_pw_msg[48];
+static char     wel_rec_buf[4];     /* typed recovery sum               */
+static uint32_t wel_rec_len;
+static uint32_t wel_rec_tries;
+
+static const user_account_t *wel_selected(void) {
+    uint32_t n = user_count();
+    if (!n)
+        return 0;
+    if (wel_sel >= n)
+        wel_sel = 0;
+    return &get_all_users_list()[wel_sel];
+}
+
+static bool wel_sel_has_pw(void) {
+    const user_account_t *u = wel_selected();
+    return u && u->has_pw;
+}
+
+static int welcome_row_at(uint32_t cx, uint32_t cy) {
+    uint32_t W = video_width(), H = video_height();
+    uint32_t cardx = W / 2 - 190, cardy = H / 2 - 140 - 30;
+    uint32_t n = user_count();
+    if (!n || cx < cardx + 12 || cx >= cardx + 12 + (380 - 24) ||
+        cy < cardy + WEL_ROWS_TOP ||
+        cy >= cardy + WEL_ROWS_TOP + n * WEL_ROW_H)
+        return -1;
+    return (int)((cy - cardy - WEL_ROWS_TOP) / WEL_ROW_H);
 }
 
 static void welcome_paint(void) {
@@ -1407,34 +3383,71 @@ static void welcome_paint(void) {
     uint32_t cardx = cx - cw / 2, cardy = H / 2 - ch / 2 - 30;
     gfx_frame(cardx, cardy, cw, ch, col_bar_bg, col_win_border);
 
-    /* avatar: accent ring + light head-and-shoulders glyph */
-    wel_av_x = cx;
-    wel_av_y = cardy + 96;
-    disc_fill((int)wel_av_x, (int)wel_av_y, 47, col_accent);
-    for (int dy = -26; dy <= 26; dy++)         /* shoulders, clipped to  */
-        for (int dx = -26; dx <= 26; dx++) {   /* the ring's inner disc  */
-            int sx = (int)wel_av_x + dx, sy = (int)wel_av_y + 38 + dy;
-            int vx = sx - (int)wel_av_x, vy = sy - (int)wel_av_y;
-            if (dx * dx + dy * dy <= 26 * 26 &&
-                vx * vx + vy * vy <= 44 * 44)
-                gfx_rect((uint32_t)sx, (uint32_t)sy, 1, 1, col_text);
+    /* the account rows: name (type) and whether a password guards it */
+    const user_account_t *t = get_all_users_list();
+    uint32_t n = user_count();
+    for (uint32_t i = 0; i < n && i < 8; i++) {
+        uint32_t ry = cardy + WEL_ROWS_TOP + i * WEL_ROW_H;
+        if (i == wel_sel)
+            gfx_rect(cardx + 12, ry, cw - 24, 22, col_menu_hover);
+        char row[64];
+        ksprintf(row, sizeof(row), " %u. %-14s %-9s %s",
+                 (unsigned)(i + 1), t[i].username, user_type_str(t[i].type),
+                 t[i].has_pw ? "pw" : "-");
+        gfx_text(cardx + 16, ry + 3, row,
+                 i == wel_sel ? col_text : col_dim);
+        if (i == wel_sel) {
+            wel_av_x = cardx + 12 + (cw - 24) / 2;
+            wel_av_y = ry + 11;
         }
-    disc_fill((int)wel_av_x, (int)wel_av_y - 14, 15, col_text);
+    }
 
-    char line[48];
+    char line[64];
     int  tw;
-    ksprintf(line, sizeof(line), "Welcome to TavrixOS");
-    tw = gfx_text_w(line);
-    gfx_text_on(cx - tw / 2, 64, line, col_text, page);
-
-    tw = gfx_text_w(wel_name);
-    gfx_text_on(cx - tw / 2, cardy + 168, wel_name, col_text, col_bar_bg);
-    tw = gfx_text_w(wel_type);
-    gfx_text_on(cx - tw / 2, cardy + 190, wel_type, col_accent, col_bar_bg);
-
-    ksprintf(line, sizeof(line), "click the user icon to sign in");
-    tw = gfx_text_w(line);
-    gfx_text_on(cx - tw / 2, cardy + 228, line, col_dim, col_bar_bg);
+    if (wel_state == WP_PASSWORD) {
+        ksprintf(line, sizeof(line), "password for '%s' - Enter submits",
+                 wel_name);
+        tw = gfx_text_w(line);
+        gfx_text_on(cx - tw / 2, cardy + 218, line, col_text, col_bar_bg);
+        uint32_t fx = cx - 80, fy = cardy + 238;
+        gfx_rect(fx, fy, 160, 22, col_bar_bg);
+        gfx_frame(fx, fy, 160, 22, col_bar_bg, col_accent);
+        if (wel_pw_len) {
+            char dots[36];
+            for (uint32_t d = 0; d < wel_pw_len && d < sizeof(dots) - 1;
+                 d++)
+                dots[d] = '*';
+            dots[wel_pw_len < sizeof(dots) - 1 ? wel_pw_len
+                 : sizeof(dots) - 1] = 0;
+            gfx_text(fx + 6, fy + 4, dots, col_text);
+        }
+        gfx_rect(fx + 8 + gfx_text_w(wel_pw_buf), fy + 3, 2, 16,
+                 col_cursor_line);
+    } else if (wel_state == WP_RECOVERY) {
+        const user_account_t *su = wel_selected();
+        ksprintf(line, sizeof(line), "forgot password - %u + %u = ?",
+                 su ? (unsigned)su->rec_a : 0u,
+                 su ? (unsigned)su->rec_b : 0u);
+        tw = gfx_text_w(line);
+        gfx_text_on(cx - tw / 2, cardy + 218, line, col_text, col_bar_bg);
+        uint32_t fx = cx - 40, fy = cardy + 238;
+        gfx_rect(fx, fy, 80, 22, col_bar_bg);
+        gfx_frame(fx, fy, 80, 22, col_bar_bg, col_accent);
+        if (wel_rec_len)
+            gfx_text(fx + 6, fy + 4, wel_rec_buf, col_text);
+        gfx_rect(fx + 8 + gfx_text_w(wel_rec_buf), fy + 3, 2, 16,
+                 col_cursor_line);
+    } else {
+        ksprintf(line, sizeof(line), "click a row or press 1..%u to pick",
+                 (unsigned)(user_count() ? user_count() : 1));
+        tw = gfx_text_w(line);
+        gfx_text_on(cx - tw / 2, cardy + 218, line, col_dim, col_bar_bg);
+    }
+    if (wel_pw_msg[0]) {
+        tw = gfx_text_w(wel_pw_msg);
+        gfx_text_on(cx - tw / 2, cardy + 262, wel_pw_msg, 0xE0A030u,
+                    col_bar_bg);
+    }
 
     ksprintf(line, sizeof(line), "TavrixOS %s - modular kernel",
              TAVRIX_VERSION);
@@ -1442,26 +3455,35 @@ static void welcome_paint(void) {
     gfx_text_on(cx - tw / 2, H - 28, line, col_dim, page);
 }
 
-static void welcome_show(void) {
-    const user_account_t *u = find_user_by_uid(1);
-    if (!u)
-        u = get_all_users_list();      /* registry head fallback       */
+static void wel_sync_selected(void) {
+    uint32_t n = user_count();
+    if (!n)
+        return;
+    if (wel_sel >= n)
+        wel_sel = 0;
+    const user_account_t *u = &get_all_users_list()[wel_sel];
     size_t i = 0;
-    wel_name[0] = 0;
-    if (u)
-        for (; i < sizeof(wel_name) - 1 && u->username[i]; i++)
-            wel_name[i] = u->username[i];
-    if (!i)
-        wel_name[i++] = 'u', wel_name[i++] = 's', wel_name[i++] = 'e',
-        wel_name[i++] = 'r';
+    for (; i < sizeof(wel_name) - 1 && u->username[i]; i++)
+        wel_name[i] = u->username[i];
     wel_name[i] = 0;
-    ksprintf(wel_type, sizeof(wel_type), "%s",
-             u ? user_type_str(u->type) : "?");
+    ksprintf(wel_type, sizeof(wel_type), "%s", user_type_str(u->type));
+    wel_uid = u->uid;
+}
+
+static void welcome_show(void) {
+    wel_sel = 0;
+    wel_state = WP_PICK;
+    wel_pw_len = 0;
+    wel_pw_tries = 0;
+    wel_pw_msg[0] = 0;
+    wel_rec_len = 0;
+    wel_rec_tries = 0;
+    wel_sync_selected();
 
     welcome_paint();
-    kprintf("[gem] welcome: %u account(s), sign-in icon at (%u,%u) - "
-            "click to enter the desktop\n", (unsigned)user_count(),
-            (unsigned)wel_av_x, (unsigned)wel_av_y);
+    kprintf("[gem] welcome: %u account(s) - press 1..%u or click a row, "
+            "Enter signs in\n", (unsigned)user_count(),
+            (unsigned)user_count());
 }
 
 /* dry run: proves the routing geometry without consuming the gate */
@@ -1480,20 +3502,146 @@ static bool welcome_wait(uint32_t timeout_ms) {
         if (click_pending) {               /* real mouse press edge      */
             uint32_t cx = click_x, cy = click_y;
             click_pending = false;
-            if (welcome_hit(cx, cy)) {
-                kprintf("[gem] welcome click %u,%u -> sign-in ok\n",
-                        (unsigned)cx, (unsigned)cy);
-                signed_in = true;
+            int row = welcome_row_at(cx, cy);
+            if (row >= 0) {
+                wel_sel = (uint32_t)row;
+                wel_sync_selected();
+                kprintf("[gem] welcome: picked '%s' (%s)\n", wel_name,
+                        wel_type);
+                if (!wel_sel_has_pw()) {
+                    signed_in = true;      /* click-through sign-in      */
+                    continue;
+                }
+                wel_state = WP_PASSWORD;
+                wel_pw_len = 0;
+                wel_pw_buf[0] = 0;
+                wel_pw_tries = 0;
+                wel_pw_msg[0] = 0;
+                welcome_paint();
             } else
-                kprintf("[gem] welcome: click %u,%u outside the icon\n",
+                kprintf("[gem] welcome: click %u,%u outside the card\n",
                         (unsigned)cx, (unsigned)cy);
         }
         while (key_tail != key_head && !signed_in) {
             char ch = key_q[key_tail & (sizeof(key_q) - 1)];
             key_tail++;
+            if (wel_state == WP_PICK) {
+                if (ch >= '1' && ch <= '9') {
+                    uint32_t k = (uint32_t)(ch - '1');
+                    if (k < user_count() && k != wel_sel) {
+                        wel_sel = k;
+                        wel_sync_selected();
+                        kprintf("[gem] welcome: picked '%s' (%s)\n",
+                                wel_name, wel_type);
+                        welcome_paint();
+                    }
+                } else if (ch == '\r' || ch == '\n') {
+                    if (!wel_sel_has_pw())
+                        signed_in = true;  /* keyboard sign-in           */
+                    else {
+                        wel_state = WP_PASSWORD;
+                        wel_pw_len = 0;
+                        wel_pw_buf[0] = 0;
+                        wel_pw_tries = 0;
+                        wel_pw_msg[0] = 0;
+                        kprintf("[gem] welcome: '%s' is password-protected "
+                                "- type it, Enter submits\n", wel_name);
+                        welcome_paint();
+                    }
+                }
+                continue;
+            }
+            if (wel_state == WP_PASSWORD) {
+                if (ch == 'r' || ch == 'R') {
+                    wel_state = WP_RECOVERY;
+                    wel_rec_len = 0;
+                    wel_rec_buf[0] = 0;
+                    wel_rec_tries = 0;
+                    wel_pw_msg[0] = 0;
+                    kprintf("[gem] welcome: recovery question for '%s'\n",
+                            wel_name);
+                    welcome_paint();
+                } else if (ch == '\r' || ch == '\n') {
+                    wel_pw_buf[wel_pw_len] = 0;
+                    if (users_verify_password(wel_uid, wel_pw_buf)) {
+                        kprintf("[gem] welcome: password accepted for "
+                                "'%s'\n", wel_name);
+                        signed_in = true;
+                    } else {
+                        wel_pw_tries++;
+                        ksprintf(wel_pw_msg, sizeof(wel_pw_msg),
+                                 "wrong password (%u/3) - r = recovery",
+                                 (unsigned)wel_pw_tries);
+                        kprintf("[gem] welcome: wrong password (%u/3) for "
+                                "'%s'\n", (unsigned)wel_pw_tries,
+                                wel_name);
+                        wel_pw_len = 0;
+                        wel_pw_buf[0] = 0;
+                        if (wel_pw_tries >= 3) {
+                            wel_state = WP_RECOVERY;
+                            wel_rec_len = 0;
+                            wel_rec_buf[0] = 0;
+                            wel_rec_tries = 0;
+                            wel_pw_msg[0] = 0;
+                            kprintf("[gem] welcome: 3 wrong passwords - "
+                                    "recovery question\n");
+                        }
+                        welcome_paint();
+                    }
+                } else if (ch == '\b' || ch == 0x7f) {
+                    if (wel_pw_len)
+                        wel_pw_len--;
+                    welcome_paint();
+                } else if (ch >= 32 && ch < 127 &&
+                           wel_pw_len < sizeof(wel_pw_buf) - 1) {
+                    wel_pw_buf[wel_pw_len++] = ch;
+                    welcome_paint();
+                }
+                continue;
+            }
+            /* WP_RECOVERY: the math question resets the password */
             if (ch == '\r' || ch == '\n') {
-                kprintf("[gem] welcome: keyboard sign-in\n");
-                signed_in = true;
+                uint32_t v = 0;
+                for (uint32_t d = 0; d < wel_rec_len; d++) {
+                    if (wel_rec_buf[d] < '0' || wel_rec_buf[d] > '9') {
+                        v = 99;            /* junk -> always wrong       */
+                        break;
+                    }
+                    v = v * 10 + (uint32_t)(wel_rec_buf[d] - '0');
+                }
+                if (users_verify_recovery(wel_uid, v)) {
+                    users_clear_password(wel_uid);
+                    ksprintf(wel_pw_msg, sizeof(wel_pw_msg),
+                             "password cleared - sign in without one");
+                    kprintf("[gem] welcome: recovery answer right - "
+                            "password cleared for '%s'\n", wel_name);
+                    wel_state = WP_PICK;
+                    welcome_paint();
+                } else {
+                    wel_rec_tries++;
+                    ksprintf(wel_pw_msg, sizeof(wel_pw_msg),
+                             "wrong answer (%u/3)", (unsigned)wel_rec_tries);
+                    kprintf("[gem] welcome: wrong recovery answer (%u/3)"
+                            "\n", (unsigned)wel_rec_tries);
+                    wel_rec_len = 0;
+                    wel_rec_buf[0] = 0;
+                    if (wel_rec_tries >= 3) {
+                        wel_state = WP_PICK;
+                        wel_pw_msg[0] = 0;
+                        kprintf("[gem] welcome: 3 wrong answers - back to "
+                                "the picker\n");
+                    }
+                    welcome_paint();
+                }
+            } else if (ch == '\b' || ch == 0x7f) {
+                if (wel_rec_len)
+                    wel_rec_len--;
+                welcome_paint();
+            } else if (ch >= '0' && ch <= '9' &&
+                       wel_rec_len < sizeof(wel_rec_buf) - 1) {
+                wel_rec_buf[wel_rec_len++] = ch;
+                wel_rec_buf[wel_rec_len] = 0;
+                welcome_paint();
             }
         }
         if (signed_in)
@@ -1502,14 +3650,73 @@ static bool welcome_wait(uint32_t timeout_ms) {
             cursor_paint();
             cur_moved = false;
         }
-        if (timer_ms() - start >= timeout_ms) {
-            kprintf("[gem] welcome: no input in %ums - auto sign-in\n",
-                    (unsigned)timeout_ms);
-            break;
+        /* keyboard pump: the kmain gem_key pump only starts AFTER
+           welcome_wait returns, so the picker polls the PS/2 driver
+           here - without this its keyboard path never saw a key */
+        {
+            int kc;
+            while ((kc = kbd_getchar()) >= 0)
+                gem_key((char)kc);
+        }
+        /* headless boots: only the untouched picker with a pw-free
+           account auto-signs-in; the password/recovery states wait */
+        if (wel_state == WP_PICK && !wel_sel_has_pw() &&
+            timer_ms() - start >= timeout_ms) {
+            kprintf("[gem] welcome: no input in %ums - auto sign-in as "
+                    "'%s'\n", (unsigned)timeout_ms, wel_name);
+            signed_in = true;
         }
         thread_sleep_ms(20);
     }
+    if (signed_in)
+        login_start(wel_uid);            /* one place: who is at the desk */
     return signed_in;
+}
+
+/* ---- 0.27.0 session plumbing ----
+ * The menu items run on the gem thread; the welcome picker runs on the
+ * BSP thread inside kmain's pump. The request flag bridges them: the
+ * menu sets it, kmain consumes it once and calls gem_session_cycle. */
+static volatile bool wel_requested;
+
+void gem_request_welcome(void) {
+    wel_requested = true;
+}
+
+bool gem_take_welcome_request(void) {
+    if (!wel_requested)
+        return false;
+    wel_requested = false;
+    return true;
+}
+
+void gem_session_cycle(void) {
+    kprintf("[gem] session cycle: back to the account picker\n");
+    welcome_show();
+    welcome_route_selftest();
+    welcome_wait(60000);
+    kprintf("[gem] welcome: signed in as '%s' - composing desktop\n",
+            wel_name);
+    gfx_clear(0x00000000);
+    gem_desktop_repaint();
+    cursor_erase();
+    cur_x = video_width() / 2;
+    cur_y = video_height() / 2;
+    cur_dx = cur_x;
+    cur_dy = cur_y;
+    cur_drawn = false;
+}
+
+/* every window down, including the popup: the desk belongs to the
+ * next sign-in (Log out / Log off; Switch user keeps the windows) */
+static void gem_close_all_windows(void) {
+    for (int i = 0; i < WIN_COUNT; i++) {
+        wins[i].open = false;
+        wins[i].minimized = false;
+        wins[i].maxed = false;
+    }
+    menu_open = false;
+    gem_desktop_repaint();
 }
 
 /* ---- entry / exit ---- */
@@ -1947,6 +4154,14 @@ bool gem_start(void) {
             wel_name);
     /* 0.20.9: the splash dies here - a clean canvas zero before the
      * compose guarantees no 80-100 remnant can bleed into the desktop */
+    pgv_desk_init();                    /* 0.32.0: decode via libpgv  */
+    gem32_client_init();                /* 0.33.0: pack via loader     */
+    if (!login_current())               /* 0.33.1: auto sign-in - the
+                                           desktop owns a session like a
+                                           Windows install with one
+                                           default user, so the files
+                                           window opens on the C: view  */
+        login_start(1);
     kprintf("[gem] init: canvas zero + compose\n");
     gfx_clear(0x00000000);
     /* BUG-048: BUG-041 pattern - the last splash frame must not survive

@@ -24,6 +24,13 @@
 #define TDF_P_TFS       4u            /* TFSD data partition            */
 #define TDF_P_DATA      5u            /* user-created raw data volume   */
 
+/* The C: drive model: ONE TFSS partition per install - the whole
+ * drive the user sized at install time (default ~10 GiB), formatted
+ * TFSS and holding operation/ + program/ + users/ inside it. There
+ * are no per-folder partitions; the test images use a small disk
+ * (50 MB) so the data partition there is scaled down accordingly. */
+#define TDF_DATA_DEFAULT_LBA 20971520ull    /* ~10 GiB at 512 B/sector */
+
 #define TDF_F_RDONLY    1u            /* partition flags: bit 0         */
 #define TDF_ALIGN       8u            /* partitions align to one 4K blk */
 

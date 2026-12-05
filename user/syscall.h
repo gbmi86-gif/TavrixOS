@@ -35,6 +35,15 @@
                          /*   op 3 purge the trash bin                    */
 #define SYS_FS_TRASH_LIST 16 /* rdi=buf rsi=cap -> count; buf gets one
                                 NUL-terminated name per line, gated     */
+#define SYS_USERS_ADMIN 17 /* rdi=op -> 0/-1                                */
+                         /*   op 1 create: rsi=name(NUL) rdx=type         */
+                         /*   op 2 delete: rsi=name(NUL)                  */
+                         /*   op 3 passwd: rsi=name(NUL) rdx=pw(NUL)      */
+                         /*   op 4 list:   rsi=buf rdx=cap -> count       */
+
+#define SYS_LBT     18  /* rdi=op: 1 load a book (rsi=lib name)      */
+                         /*   2 resolve export (rsi=sym) -> address   */
+                         /*   3 info text (rsi=buf rdx=cap) -> count  */
 
 /* stdin plumbing (see syscall.c): the kernel terminal hands the
  * keyboard over ("sh" command), keys flow here, SYS_READ(0) serves

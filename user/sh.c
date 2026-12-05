@@ -21,6 +21,7 @@
 #define SYS_PARTCTL   14
 #define SYS_FS_TRASH  15            /* op 1 trash / 2 restore / 3 purge */
 #define SYS_FS_TRASH_LIST 16        /* rdi=buf rsi=cap -> count         */
+#define SYS_USERS_ADMIN 17          /* op 1 add / 2 del / 3 passwd / 4 ls */
 
 static long sys3(long n, long a, long b, long c) {
     long r;
@@ -30,6 +31,14 @@ static long sys3(long n, long a, long b, long c) {
                       : "memory", "rcx", "r11");
     return r;
 }
+
+/* 0.27.0: account management is an admin act - the shell asks the
+   kernel session record through SYS_USERS_ADMIN(whoami) */
+static int sh_is_admin(void) {
+    long w = sys3(SYS_USERS_ADMIN, 5, 0, 0);
+    return w >= 0 && (w & 0xff) == 0;
+}
+
 
 static void out(const char *s, long n) {
     sys3(SYS_WRITE, 1, (long)s, n);
@@ -319,7 +328,7 @@ __attribute__((section(".text.first"))) void _start(void) {
         if (*cmd == 0) {
             /* empty line */
         } else if (scmp(cmd, "help") == 0) {
-            say("commands: help echo write cat uptime format parts disks part probe trash\n");
+            say("commands: help echo write cat uptime format parts disks part probe trash users\n");
         } else if (scmp(cmd, "trash") == 0) {
             /* 0.25.0 trash bin: ls / rm <file> / restore <name> / purge */
             char *sub = tok(&arg);
@@ -343,6 +352,55 @@ __attribute__((section(".text.first"))) void _start(void) {
                 say("usage: trash ls | trash rm <file> | "
                     "trash restore <name> | trash purge\n");
             }
+        } else if (scmp(cmd, "whoami") == 0) {
+            long w = sys3(SYS_USERS_ADMIN, 5, 0, 0);
+            if (w < 0)
+                say("whoami: nobody signed in\n");
+            else {
+                char d[12];
+                num2dec(d, (w >> 8) & 0xff);
+                say("uid "); say(d);
+                say((w & 0xff) == 0 ? " (admin)\n"
+                    : (w & 0xff) == 1 ? " (standard)\n" : " (guest)\n");
+            }
+        } else if (scmp(cmd, "users") == 0) {
+            char b[512];
+            long n = sys3(SYS_USERS_ADMIN, 4, (long)b, sizeof(b));
+            if (n <= 0)
+                say("users: registry empty\n");
+            else
+                say(b);
+        } else if (scmp(cmd, "useradd") == 0) {
+            if (!sh_is_admin())
+                say("useradd: admin session required\n");
+            else {
+            /* useradd <name> <admin|standard|guest> */
+            char *nm = tok(&arg), *ty = tok(&arg);
+            long t = scmp(ty, "admin") == 0 ? 0
+                   : scmp(ty, "guest") == 0 ? 2 : 1;
+            if (!*nm)
+                say("usage: useradd <name> <admin|standard|guest>\n");
+            else
+                say(sys3(SYS_USERS_ADMIN, 1, (long)nm, t) == 0
+                    ? "useradd: created\n" : "useradd: refused\n");
+            }
+        } else if (scmp(cmd, "userdel") == 0 && *arg) {
+            if (!sh_is_admin())
+                say("userdel: admin session required\n");
+            else
+                say(sys3(SYS_USERS_ADMIN, 2, (long)arg, 0) == 0
+                    ? "userdel: deleted\n"
+                    : "userdel: refused (owner/last admin)\n");
+        } else if (scmp(cmd, "passwd") == 0) {
+            /* passwd <name> <password> - guests can never get one */
+            char *nm = tok(&arg), *pw = tok(&arg);
+            if (!sh_is_admin())
+                say("passwd: admin session required\n");
+            else if (!*nm || !*pw)
+                say("usage: passwd <name> <password>\n");
+            else
+                say(sys3(SYS_USERS_ADMIN, 3, (long)nm, (long)pw) == 0
+                    ? "passwd: set (salted sha256)\n" : "passwd: failed\n");
         } else if (scmp(cmd, "echo") == 0) {
             say(arg); say("\n");
         } else if (scmp(cmd, "write") == 0) {

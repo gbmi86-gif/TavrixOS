@@ -3,6 +3,7 @@
  * switch_ctx pops: [r15][r14][r13][r12][rbx][rbp][ret=thread_start].
  */
 #include "threads.h"
+#include "../process/process.h"
 #include "../gdt/gdt.h"
 #include "scheduler/scheduler.h"
 #include "memory/heap.h"
@@ -230,6 +231,64 @@ uint64_t thread_count(void) {
     for (tcb_t *t = g_thread_list; t; t = t->sl_next)
         if (t->state != THREAD_DEAD)
             n++;
+    return n;
+}
+
+int thread_terminate(uint64_t tid) {
+    uint64_t fl = spin_lock_irqsave(&list_lock);
+    tcb_t *t = thread_by_id(tid);
+    if (!t) {
+        spin_unlock_irqrestore(&list_lock, fl);
+        return -1;
+    }
+    if (t == sched_current()) {
+        spin_unlock_irqrestore(&list_lock, fl);
+        return -2;
+    }
+    if (!t->owner) {
+        spin_unlock_irqrestore(&list_lock, fl);
+        return -3;                     /* kernel-owned: never from GUI */
+    }
+    if (t->state == THREAD_DEAD || t->state == THREAD_RUNNING ||
+        t->state == THREAD_SWITCHING) {
+        spin_unlock_irqrestore(&list_lock, fl);
+        return -5;
+    }
+    if (t->state == THREAD_READY)
+        sched_remove(t);               /* out of the queue first       */
+    t->state = THREAD_DEAD;            /* sched_wake ignores DEAD      */
+    process_t *pr = t->owner;
+    if (pr->thread_count > 0)
+        pr->thread_count--;
+    if (!pr->thread_count)
+        pr->status = 1;
+    spin_unlock_irqrestore(&list_lock, fl);
+    kprintf("[kill] thread %llu '%s' terminated (End Task)\n",
+            (unsigned long long)t->id, t->name);
+    return 0;
+}
+
+unsigned threads_snapshot(thread_info_t *out, unsigned max) {
+    if (!out)
+        return 0;
+    uint64_t fl = spin_lock_irqsave(&list_lock);
+    unsigned n = 0;
+    for (tcb_t *t = g_thread_list; t && n < max; t = t->sl_next) {
+        if (t->state == THREAD_DEAD)
+            continue;
+        out[n].id = t->id;
+        unsigned k = 0;
+        for (; t->name[k] && k < sizeof(out[n].name) - 1; k++)
+            out[n].name[k] = t->name[k];
+        out[n].name[k] = 0;
+        out[n].state = thread_state_name(t->state);
+        out[n].nice = t->nice;
+        out[n].weight = t->weight;
+        out[n].vruntime = t->vruntime;
+        out[n].cpu_time = t->cpu_time;
+        n++;
+    }
+    spin_unlock_irqrestore(&list_lock, fl);
     return n;
 }
 

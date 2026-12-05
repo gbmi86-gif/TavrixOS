@@ -30,7 +30,7 @@ ISO_KERNEL_LBA = KERNEL_BYTE_OFFSET // BLOCK  # 16384 (2048B blocks)
 USER_BYTE_OFFSET = 0x3000000              # 48 MiB = ATA LBA 0x18000 (512B)
 ISO_USER_LBA = USER_BYTE_OFFSET // BLOCK  # 24576 (2048B blocks)
 TDF_LBA = 9                               # stage1=0, stage2=1..8, TDF header=9
-USER_PROGS    = ["hello", "fsdemo", "sh", "forkdemo", "fddemo", "clockdemo", "pingdemo"]       # ring-3 programs (build order)
+USER_PROGS    = ["hello", "fsdemo", "sh", "forkdemo", "fddemo", "clockdemo", "pingdemo", "libdemo", "icondemo"]       # ring-3 programs (build order)
 USER_BASE     = 0x10000000                # first program VA slot
 USER_STRIDE   = 0x100000                  # 1 MiB per program
 DATE = bytes([0x7E, 0x0B, 0x1B, 0x00, 0x00, 0x00, 0x00])  # 2026-11-27, ISO 7-byte field

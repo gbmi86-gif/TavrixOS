@@ -161,7 +161,7 @@ TFSC_MAGIC = b"TFSC"
 TFSC_VERSION = 1
 TFSC_REL_LBA = 4080                    # table = 4080..4087, TVSG at 4095
 TFSC_REC = 88
-TFSC_MAX = 8
+TFSC_MAX = 9   # 0.32.0: 9 ring-3 programs (icondemo joined)
 
 
 def tfsc_table(archive: bytes) -> bytes:

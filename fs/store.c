@@ -10,7 +10,10 @@
 #include "fs/store.h"
 #include "fs/tfsd.h"
 #include "fs/ramfs.h"
+#include "user/pgv_icons.h"      /* 0.32.0: seeded icon blobs */
 #include "kernel/string.h"
+#include "kernel/kprintf.h"
+#include "kernel/kernel.h"   /* TAVRIX_VERSION */
 
 static bool on_disk;
 
@@ -40,6 +43,68 @@ static void seed_static(void) {
     if (store_mkdir("docs"))
         put("docs/about.txt",
             "subdirectories work: this file lives in /docs\n");
+    /* 0.32.0: sample PGV icons from the Hoobi PGV project - the whole
+       icon chain reads these: libpgv.lbt decodes them for the desktop
+       and for ring-3 icondemo */
+    {
+        for (unsigned i = 0; i < PGV_ICON_COUNT; i++) {
+            char path[24];
+            unsigned k = 0;
+            for (; pgv_icons[i].name[k] && k < 16; k++)
+                path[k] = pgv_icons[i].name[k];
+            path[k++] = '.';
+            path[k++] = 'p';
+            path[k++] = 'g';
+            path[k++] = 'v';
+            path[k] = 0;
+            store_put(path, pgv_icons[i].data, pgv_icons[i].len);
+        }
+    }
+}
+
+/* 0.33.0: the windows-style drive layout on TFSS - system folders
+   in the root like a Windows drive: C:\operation (system + driver),
+   C:\program (one folder per app), C:\user (the users tree). */
+static void seed_layout(void) {
+    static const char *dirs[10] = {
+        "operation", "operation/system", "operation/driver",
+        "program", "program/clock", "program/libapp",
+        "program/libapp2", "program/icondemo",
+        "users", "users/tavrix"          /* C:\user -> the users tree   */
+    };
+    static const struct { const char *path, *text; } files[7] = {
+        { "operation/system/version.txt",
+          "TavrixOS " TAVRIX_VERSION "\n"
+          "kernel: independent of the boot loader, high memory\n"
+          "fs: TFSS (tfsd) - journaled WAL, CRC32, 255-char names\n"
+          "boot map: TDF partitions (not MBR/GPT)\n"
+          "C: = ONE TFSS partition, user-sized (default ~10 GiB)\n" },
+        { "operation/system/about.txt",
+          "operation holds the system side of the drive:\n"
+          "  system - kernel metadata and versions\n"
+          "  driver - the driver registry summary\n" },
+        { "operation/driver/drivers.txt",
+          "drivers attached at boot:\n"
+          "  ata0 (block), e1000 (net), ps2 keyboard, ps2 mouse,\n"
+          "  bochs dispi (gem video), uvc (claims nothing), ramfs\n" },
+        { "program/clock/about.txt",
+          "clock - ring-3 monotonic clock demo\n" },
+        { "program/libapp/about.txt",
+          "libapp - links libfmt.lbt through SYS_LBT\n" },
+        { "program/libapp2/about.txt",
+          "libapp2 - second instance of the libfmt-linked app\n" },
+        { "program/icondemo/about.txt",
+          "icondemo - renders the desktop icons through libpgv\n"
+          "containers: clock.taex, libapp.taex, icondemo.taex\n" },
+    };
+    for (unsigned i = 0; i < 10; i++)
+        if (!store_mkdir(dirs[i]))
+            kprintf("[tfsd] seed: mkdir %s -> EEXIST/FAIL\n",
+                    dirs[i]);
+    for (unsigned i = 0; i < 7; i++)
+        if (!store_put(files[i].path, files[i].text,
+                       (uint32_t)strlen(files[i].text)))
+            kprintf("[tfsd] seed: put %s -> FAIL\n", files[i].path);
 }
 
 static void refresh_sysinfo(void) {
@@ -56,6 +121,7 @@ void store_init(void) {
     on_disk = tfsd_mount();
     if (!on_disk || tfsd_fresh_format())
         seed_static();                   /* fresh backend: seed files     */
+    seed_layout();                       /* 0.33.0: drive layout, always */
     refresh_sysinfo();                   /* regenerated on every boot     */
 }
 
@@ -65,6 +131,7 @@ bool store_format(void) {
     if (!tfsd_format())
         return false;
     seed_static();                   /* fresh store gets the seed files  */
+    seed_layout();                   /* 0.33.0: drive layout, always     */
     refresh_sysinfo();
     return true;
 }
