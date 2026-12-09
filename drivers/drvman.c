@@ -70,6 +70,7 @@ void drvman_init(void) {
     drvman_register(&drv_e1000);
     drvman_register(&drv_ahci);
     drvman_register(&drv_usb);
+    drvman_register(&drv_gpu);         /* 0.34.0: GPU class + boot LFB */
     drvman_register(&drv_uvc);         /* 0.29.0: webcam class visible */
     /* 0.19.0 module manifests: validate dependencies once, at load.
      * A dep names a module that must be registered by now (layer deps

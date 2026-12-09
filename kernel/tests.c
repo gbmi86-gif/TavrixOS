@@ -4,6 +4,7 @@
  * Phase 2 (threaded): fair-share load distribution check, end-to-end
  *   pmitc messaging with ack receipts, process/session/group tables.
  * Verdict line is grep-friendly: "ALL TESTS PASSED" / "N TEST FAILURES". */
+#include "../drivers/gpu.h"
 #include "tests.h"
 #include "kernel.h"
 #include "kprintf.h"
@@ -318,81 +319,66 @@ static void test_storage_ahci(void) {
         return;
     }
     static uint8_t pio[2048], dma[2048], orig[2048];
-    bool ok = ata_read_sectors(0, 4, pio);
-    ok = ok && ahci_read_sectors(0, 4, dma);
+    /* LBA 130..133 = stage2: immutable (LBA 1..129 are the TDF header +
+       directory, which the earlier partition tests legitimately rewrite
+       on the boot disk only) */
+    bool ok = ata_read_sectors(130, 4, pio);
+    ok = ok && ahci_read_sectors(130, 4, dma);
     ok = ok && memcmp(pio, dma, sizeof(pio)) == 0;
 
-    ok = ok && ahci_read_sectors(8, 4, orig);
+    ok = ok && ahci_read_sectors(138, 4, orig);
     for (int i = 0; i < 2048; i++)
         dma[i] = (uint8_t)(i * 37 + 0x5A);
-    ok = ok && ahci_write_sectors(8, 4, dma);
-    ok = ok && ahci_read_sectors(8, 4, pio);
+    ok = ok && ahci_write_sectors(138, 4, dma);
+    ok = ok && ahci_read_sectors(138, 4, pio);
     ok = ok && memcmp(pio, dma, sizeof(pio)) == 0;
-    ok = ok && ahci_write_sectors(8, 4, orig);   /* restore */
+    ok = ok && ahci_write_sectors(138, 4, orig);   /* restore */
 
-    kprintf("[test] ahci dma == ata pio over LBA0-3, "
-            "write/readback/restore at LBA8\n");
+    kprintf("[test] ahci dma == ata pio over LBA130-133, "
+            "write/readback/restore at LBA138\n");
     test_report("storage ahci dma path + writeback", ok);
 }
 
-static uint32_t dm_rd32(const uint8_t *p) {   /* TDF header field read */
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
 
 static void test_diskman(void) {
     /* the Disk Management module: one TDF table per disk. The second
        disk (the AHCI scratch copy) gets the full shrink / create /
        readback / grow / delete / restore cycle; the boot disk's table
        stays untouched. Needs a second disk on the bus - a plain
-       -drive boot skips honestly. */
+       -drive boot skips honestly. Every commit is proven by re-reading
+       BOTH on-disk copies (primary + backup) straight from the media. */
     if (blk_count() < 2) {
         test_skip("diskman multi-disk partition ops",
                   "only one disk on the bus");
         return;
     }
     diskman_report();
+    uint32_t sz = 0;
+    unsigned np = 0;
     bool ok = diskman_has_tdf(1);
-    /* shrink the copy's TFS to open a gap - it is NOT mounted there,
+    /* shrink the copy's TFSS to open a gap - it is NOT mounted there,
        so a plain entry resize + commit is the whole story */
-    ok = ok && diskman_resize(1, "TFSD", 28672);
+    ok = ok && diskman_resize(1, "TFSS", 28672);
+    ok = ok && tdf_tab_disk_probe(1, "TFSS", &sz, &np) == 2 && sz == 28672u;
     ok = ok && diskman_create(1, "DATA1", 2048);
 
-    /* readback straight from the second disk's header sector: the new
-       entry survived the commit with a fresh CRC */
-    uint8_t sec[512];
-    ok = ok && blk_read_at(1, TDF_LBA, 1, sec);
-    ok = ok && memcmp(sec, TDF_MAGIC, 4) == 0 &&
-         crc32(sec, 508) == dm_rd32(sec + 508);
-    int found = -1;
-    if (ok) {
-        unsigned n = dm_rd32(sec + 32);
-        for (unsigned i = 0; i < n; i++) {
-            const uint8_t *e = sec + 36 + i * 32u;
-            if (memcmp(e + 16, "DATA1", 6) == 0)
-                found = (int)i;
-        }
-    }
-    ok = ok && found >= 0;
-    if (ok) {
-        const uint8_t *e = sec + 36 + (unsigned)found * 32u;
-        ok = dm_rd32(e + 12) == 2048u;
-    }
-    /* grow it back and verify both the cache and the disk agree */
+    /* readback straight from the media: the new entry survived the
+       commit with fresh CRCs in BOTH copies */
+    ok = ok && tdf_tab_disk_probe(1, "DATA1", &sz, &np) == 2 &&
+         sz == 2048u && np == 2;
+    /* grow it back and verify both copies agree */
     ok = ok && diskman_resize(1, "DATA1", 4096);
-    ok = ok && blk_read_at(1, TDF_LBA, 1, sec);
-    ok = ok && found >= 0 &&
-         dm_rd32(sec + 36 + (unsigned)found * 32u + 12) == 4096u;
+    ok = ok && tdf_tab_disk_probe(1, "DATA1", &sz, &np) == 2 && sz == 4096u;
 
-    /* the policy holds on data disks too: system types are frozen */
-    ok = ok && !diskman_delete(1, "KERNEL");
+    /* the mounted system volume of the BOOT disk can never be deleted */
+    ok = ok && !diskman_delete(0, "TFSS");
     ok = ok && diskman_delete(1, "DATA1");
-    ok = ok && diskman_part_count(1) == 4;
+    ok = ok && tdf_tab_disk_probe(1, "DATA1", &sz, &np) == 0;
+    ok = ok && diskman_part_count(1) == 1;
     /* leave the scratch table exactly as found */
-    ok = ok && diskman_resize(1, "TFSD", 61440);
-    ok = ok && blk_read_at(1, TDF_LBA, 1, sec);
-    ok = ok && crc32(sec, 508) == dm_rd32(sec + 508) &&
-         dm_rd32(sec + 32) == 4u;
+    ok = ok && diskman_resize(1, "TFSS", 61440);
+    ok = ok && tdf_tab_disk_probe(1, "TFSS", &sz, &np) == 2 &&
+         sz == 61440u && np == 1;
     test_report("diskman multi-disk partition ops", ok);
 }
 
@@ -1126,28 +1112,81 @@ static void test_tfsd(void) {
 }
 
 static void test_tfsd_format(void) {
-    /* v2: mount refuses to erase a non-blank disk, so creating a fresh
-       filesystem is an explicit action (SYS_FS_FORMAT / shell "format
-       yes"). Prove the kernel path: format, reseed, roundtrip and
-       persistence across a remount. */
+    /* The system drive (TSP/TFSS) carries the kernel and the user archive
+       as files plus the boot record that names them, so - like C: in
+       Windows - it can NOT be formatted from the running system, and the
+       two system files are immutable through the file API. Prove the
+       refusals leave everything intact and still mountable. */
     if (!ata_active()) {
-        test_skip("tfsd format + reseed + persistence", "no ATA disk");
+        test_skip("tfsd system drive protection", "no ATA disk");
         return;
     }
     uint8_t buf[64];
     uint32_t n;
-    bool ok = store_format() && store_count() >= 3;   /* seed files back */
-    exec_seed_program_folders();      /* the reseed wiped C:\program
-                                         containers - put them back   */
+    uint32_t ksz = 0;
+    bool ok = tfsd_mounted() &&
+              tfsd_size("operation/system/kernel.bin", &ksz) && ksz > 65536;
+    ok = ok && !store_format();                       /* refused         */
+    ok = ok && !tfsd_delete("operation/system/kernel.bin");
+    ok = ok && !tfsd_put("operation/system/kernel.bin", "x", 1);
+    ok = ok && !tfsd_delete("/operation/system/userarc.bin");
+    ok = ok && !tfsd_put("operation/system/userarc.bin", "x", 1);
+    uint32_t after = 0;
+    ok = ok && tfsd_remount() &&
+         tfsd_size("operation/system/kernel.bin", &after) && after == ksz;
     ok = ok && store_put("fmtprobe.txt", "format roundtrip", 16);
     ok = ok && store_get("fmtprobe.txt", buf, sizeof(buf), &n) &&
          n == 16 && memcmp(buf, "format roundtrip", 16) == 0;
-    ok = ok && tfsd_remount();             /* caches dropped, reload     */
-    memset(buf, 0, sizeof(buf));
-    ok = ok && store_get("fmtprobe.txt", buf, sizeof(buf), &n) &&
-         n == 16 && memcmp(buf, "format roundtrip", 16) == 0;
     ok = ok && store_delete("fmtprobe.txt");
-    test_report("tfsd format + reseed + persistence", ok);
+    test_report("tfsd system drive protection (no format, kernel immutable)",
+                ok);
+}
+
+static uint8_t nest_w[60000], nest_r[60000];
+
+static void test_tfsd_nested(void) {
+    /* regression for the old "tfsd_get/put fails below depth 1" report:
+       depth 1/2/3 paths, a file past the 12 direct blocks (indirect
+       block), a remount (journal + inode checksums re-verified from
+       disk), listing and a full cleanup. */
+    if (!tfsd_mounted()) {
+        test_skip("tfsd nested paths + large file", "no TFSS volume");
+        return;
+    }
+    for (uint32_t i = 0; i < sizeof(nest_w); i++)
+        nest_w[i] = (uint8_t)(i * 31u + (i >> 8));
+    uint32_t n = 0;
+    tfsd_ent_t ents[8];
+    unsigned cnt = 0;
+    bool ok = tfsd_mkdir("tn") && tfsd_mkdir("tn/a") && tfsd_mkdir("tn/a/b");
+    ok = ok && tfsd_put("tn/one.txt", "d1", 2);
+    ok = ok && tfsd_put("tn/a/two.txt", "depth two", 9);
+    ok = ok && tfsd_put("tn/a/b/big.bin", nest_w, sizeof(nest_w));
+    ok = ok && tfsd_get("tn/one.txt", nest_r, sizeof(nest_r), &n) &&
+         n == 2 && memcmp(nest_r, "d1", 2) == 0;
+    ok = ok && tfsd_get("tn/a/two.txt", nest_r, sizeof(nest_r), &n) &&
+         n == 9 && memcmp(nest_r, "depth two", 9) == 0;
+    memset(nest_r, 0, sizeof(nest_r));
+    ok = ok && tfsd_get("tn/a/b/big.bin", nest_r, sizeof(nest_r), &n) &&
+         n == sizeof(nest_w) && memcmp(nest_r, nest_w, sizeof(nest_w)) == 0;
+    /* a buffer that is too small reports the size and fails cleanly */
+    ok = ok && !tfsd_get("tn/a/b/big.bin", nest_r, 100, &n) &&
+         n == sizeof(nest_w);
+    ok = ok && tfsd_list("tn/a", ents, 8, &cnt) && cnt == 2;
+    /* everything must come back from the media after a remount */
+    memset(nest_r, 0, sizeof(nest_r));
+    ok = ok && tfsd_remount();
+    ok = ok && tfsd_get("tn/a/b/big.bin", nest_r, sizeof(nest_r), &n) &&
+         n == sizeof(nest_w) && memcmp(nest_r, nest_w, sizeof(nest_w)) == 0;
+    ok = ok && tfsd_get("tn/a/two.txt", nest_r, sizeof(nest_r), &n) &&
+         n == 9;
+    /* cleanup in dependency order; a non-empty directory must refuse */
+    ok = ok && !tfsd_rmdir("tn/a");
+    ok = ok && tfsd_delete("tn/a/b/big.bin") && tfsd_rmdir("tn/a/b");
+    ok = ok && tfsd_delete("tn/a/two.txt") && tfsd_rmdir("tn/a");
+    ok = ok && tfsd_delete("tn/one.txt") && tfsd_rmdir("tn");
+    ok = ok && !tfsd_stat("tn", &n, &(bool){false});
+    test_report("tfsd nested paths (depth 1-3) + 59 KB indirect file", ok);
 }
 
 static void test_tdf_parts(void) {
@@ -1161,23 +1200,53 @@ static void test_tdf_parts(void) {
     }
     uint8_t buf[512];                    /* readme.txt is ~340 bytes      */
     uint32_t n;
-    bool ok = tdf_part_count() == 4;
-    /* shrink TFSD to end right before USERARC: 0x18000-0x11000 LBAs */
-    ok = ok && tfsd_resize("TFSD", 28672);
+    bool ok = tdf_part_count() == 1;
+    /* shrink the system partition TFSS (the only one - "drive C") to
+       open a gap behind it */
+    ok = ok && tfsd_resize("TFSS", 28672);
     ok = ok && tfsd_remount() && tfsd_mounted();
     ok = ok && store_count() >= 3;       /* seed files survived the cut  */
-    ok = ok && tdf_part_count() == 4;
+    ok = ok && tdf_part_count() == 1;
     /* data partitions: create in the freed gap, refuse the impossible */
-    ok = ok && tdf_create("DATA0", 16384) && tdf_part_count() == 5;
-    ok = ok && !tdf_create("TOOBIG", 65536);     /* beyond the disc end  */
+    ok = ok && tdf_create("DATA0", 16384) && tdf_part_count() == 2;
+    ok = ok && !tdf_create("TOOBIG", 200000);    /* beyond the disc end  */
     ok = ok && !tdf_create("DATA0", 4096);       /* duplicate label      */
-    ok = ok && !tdf_delete("KERNEL");            /* system partition     */
-    ok = ok && !tdf_delete("TFSD");              /* the mounted FS       */
-    ok = ok && tdf_delete("DATA0") && tdf_part_count() == 4;
-    /* grow back to the full layout - nested USERARC is tolerated */
-    ok = ok && tfsd_resize("TFSD", 61440) && tfsd_remount();
+    ok = ok && !tdf_delete("TFSS");              /* the mounted FS       */
+    ok = ok && tdf_delete("DATA0") && tdf_part_count() == 1;
+    /* grow back to the full layout */
+    ok = ok && tfsd_resize("TFSS", 61440) && tfsd_remount();
     ok = ok && store_get("readme.txt", buf, sizeof(buf), &n) && n > 50;
     test_report("tdf partition ops: resize/create/delete", ok);
+}
+
+static void test_gpu(void) {
+    /* the display-controller driver: scan every PCI bus, identify the
+       adapter, size its BARs and tie the bootloader framebuffer to the
+       BAR that holds it. */
+    unsigned n = gpu_count();
+    if (!n) {
+        test_skip("gpu display controller + boot framebuffer",
+                  "no PCI display controller");
+        return;
+    }
+    const gpu_info_t *g = gpu_get(0);
+    bool ok = g && g->vid != 0 && g->vid != 0xFFFF &&
+              (g->classcode >> 16) == 0x03;
+    uint64_t p;
+    uint32_t w, h, pitch;
+    bool fb = gpu_boot_fb(&p, &w, &h, &pitch);
+    if (fb) {
+        const gpu_info_t *b = gpu_boot_adapter();
+        ok = ok && b && b->boot_vga && b->fb_bar >= 0 &&
+             b->bar[b->fb_bar].size >= (uint64_t)pitch * h &&
+             p >= b->bar[b->fb_bar].base &&
+             p + (uint64_t)pitch * h <=
+                 b->bar[b->fb_bar].base + b->bar[b->fb_bar].size;
+    }
+    kprintf("[test] gpu: %u adapter(s), first %04x:%04x %s, boot fb %s\n",
+            n, g ? g->vid : 0, g ? g->did : 0, g ? g->vendor : "?",
+            fb ? "inside its BAR" : "none");
+    test_report("gpu display controller + boot framebuffer", ok);
 }
 
 static void test_drivers(void) {
@@ -1411,8 +1480,10 @@ void tests_run_pre_sched(void) {
     test_uvc_webcam();
     test_tfsd();
     test_tfsd_format();
+    test_tfsd_nested();
     test_tdf_parts();
     test_drivers();
+    test_gpu();
     test_power();
     test_block_layer();
     test_storage_ahci();

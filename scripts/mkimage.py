@@ -15,6 +15,10 @@ bootloader/BIOS zone, so the kernel image can never overlap boot
 structures on either media.
 """
 import sys, os, struct, zlib
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tdf_tool                              # TDF v0.1 encoder (shared)
+import tfss_build                            # TFSS volume builder
+import sign_userarc
 
 STAGE1 = "asm/stage1.bin"
 STAGE2 = "asm/stage2.bin"
@@ -29,11 +33,22 @@ ISO_LOADER_LBA = 24
 ISO_KERNEL_LBA = KERNEL_BYTE_OFFSET // BLOCK  # 16384 (2048B blocks)
 USER_BYTE_OFFSET = 0x3000000              # 48 MiB = ATA LBA 0x18000 (512B)
 ISO_USER_LBA = USER_BYTE_OFFSET // BLOCK  # 24576 (2048B blocks)
-TDF_LBA = 9                               # stage1=0, stage2=1..8, TDF header=9
 USER_PROGS    = ["hello", "fsdemo", "sh", "forkdemo", "fddemo", "clockdemo", "pingdemo", "libdemo", "icondemo"]       # ring-3 programs (build order)
 USER_BASE     = 0x10000000                # first program VA slot
 USER_STRIDE   = 0x100000                  # 1 MiB per program
 DATE = bytes([0x7E, 0x0B, 0x1B, 0x00, 0x00, 0x00, 0x00])  # 2026-11-27, ISO 7-byte field
+# --- HDD layout: TDF v0.1 + ONE system partition ("drive C") ---------------
+#   LBA 0            stage1 (BIOS boot sector)
+#   LBA 1            TDF primary header, LBA 2..129 primary directory
+#   LBA 130..137     stage2 (4 KiB)        - bootloader zone, no partition
+#   LBA 138..2047    reserved for future bootloader modules
+#   LBA 2048..       TSP = the TFSS system volume (kernel + user archive are
+#                    files inside it); the rest of the disk is free for
+#                    data partitions the user creates later
+#   last 129 LBAs    backup directory + backup header
+STAGE2_LBA_HDD = 130
+TSP_FIRST, TSP_SECT = 2048, 61440            # 30 MiB (allocator cap)
+USERFILE_SECTORS = 64 + 8 + 1                # archive + TFSC + TVSG
 
 def pad(b, size):
     assert len(b) <= size, f"image part {len(b)} > {size} bytes"
@@ -87,49 +102,40 @@ def build_user_blob(prog_bins):
     assert len(blob) <= 64 * 512, "user archive exceeds 64 sectors"
     return blob
 
-def build_tdf(img_total_lbas):
-    """TDF v1 header (fs/tdf.h): one 512B sector at LBA 9. The kernel
-    derives the filesystem and user-archive geometry from these entries
-    instead of hardcoded LBAs; partition sizes are reservations, so a
-    growing kernel or archive can never spill into a neighbour."""
-    parts = [
-        (1, 0, 0,           16,                        b"BOOT"),    # stage1+stage2+hdr
-        (2, 1, 0x10000,     0x1000,                    b"KERNEL"),  # 2 MiB res
-        (3, 1, 0x18000,     0x1000,                    b"USERARC"), # 2 MiB res
-        (4, 0, 0x11000,     img_total_lbas - 0x11000,  b"TFSD"),    # to disc end
-    ]
-    hdr = bytearray(512)
-    hdr[0:4] = b"TDF1"
-    struct.pack_into("<I", hdr, 4, 1)            # version
-    struct.pack_into("<I", hdr, 8, 512)          # sector size
-    struct.pack_into("<I", hdr, 12, img_total_lbas)
-    hdr[16:32] = b"TAVRIX-0200".ljust(16)        # serial
-    struct.pack_into("<I", hdr, 32, len(parts))
-    o = 36
-    for ptype, flags, start, size, label in parts:
-        struct.pack_into("<IIII", hdr, o, ptype, flags, start, size)
-        hdr[o + 16:o + 32] = label.ljust(16)[:16]
-        o += 32
-    struct.pack_into("<I", hdr, 508, zlib.crc32(bytes(hdr[:508])) & 0xFFFFFFFF)
-    return bytes(hdr)
+def build_userfile(user_blob):
+    """operation/system/userarc.bin: 64-sector archive, 8-sector TFSC
+    table, 1-sector TVSG record (sign_userarc is the single source of the
+    record formats; the kernel reads them at these sector offsets)."""
+    archive = bytes(user_blob[:sign_userarc.ARCHIVE_LEN]).ljust(
+        sign_userarc.ARCHIVE_LEN, b"\x00")
+    tfsc = sign_userarc.tfsc_table(archive)
+    assert len(tfsc) == 4096
+    sig = sign_userarc.sig_record(archive)
+    return archive + tfsc + sig
+
 
 def build_img(stage1, stage2, kernel, user_blob):
-    img = bytearray()
-    img += stage1                              # LBA 0
-    img += pad(stage2, 4096)                   # LBA 1..8
-    img += build_tdf(IMG_TOTAL_SIZE // 512)    # LBA 9 (TDF partition table)
-    assert len(img) <= KERNEL_BYTE_OFFSET, "boot zone overflows LBA 0..0xFFFF"
-    img += b"\x00" * (KERNEL_BYTE_OFFSET - len(img))
-    img += kernel                              # byte 32 MiB = LBA 0x10000
-    assert len(img) <= USER_BYTE_OFFSET, "kernel region overflows 48 MiB"
-    img += b"\x00" * (USER_BYTE_OFFSET - len(img))
-    img += user_blob                           # byte 48 MiB = ATA LBA 0x18000
-    # the whole disc must be BIOS-visible through the end of the last
-    # chunked read: pad to the fixed 64 MiB disc size (sector-aligned)
-    if len(img) > IMG_TOTAL_SIZE:
-        raise SystemExit(f"image {len(img)} bytes exceeds the "
-                         f"{IMG_TOTAL_SIZE // (1024 * 1024)} MiB disc map")
-    img += b"\x00" * (IMG_TOTAL_SIZE - len(img))
+    total = IMG_TOTAL_SIZE // 512
+    table = tdf_tool.build_table(total, [
+        ("TSP", TSP_FIRST, TSP_FIRST + TSP_SECT - 1, "TFSS",
+         tdf_tool.ATTR_SYSTEM | tdf_tool.ATTR_BOOTABLE),
+    ])
+    volume = tfss_build.build_system_volume(
+        TSP_SECT // tfss_build.SPB, kernel, build_userfile(user_blob))
+    img = bytearray(IMG_TOTAL_SIZE)
+
+    def put(lba, data):
+        o = lba * 512
+        assert o + len(data) <= len(img), "write past the image end"
+        img[o:o + len(data)] = data
+
+    put(0, stage1)
+    put(table["primary_header_lba"], table["header"])
+    put(table["primary_directory_lba"], table["directory"])
+    put(STAGE2_LBA_HDD, pad(stage2, 4096))
+    put(TSP_FIRST, volume)
+    put(table["backup_directory_lba"], table["directory"])
+    put(table["backup_header_lba"], table["header"])
     return bytes(img)
 
 def dir_record(name, lba, size, flags=0):
@@ -294,13 +300,13 @@ def main():
     img = build_img(stage1, stage2, kernel, user_blob)
     import sign_userarc                      # 0.22.0: ed25519 TVSG record
     img = bytearray(img)
-    sign_userarc.stamp_bytes(img)
-    sign_userarc.stamp_tfsc_bytes(img)       # 0.25.0: per-binary TFSC table
+    # (the HDD image carries the signature records INSIDE userarc.bin)
     img = bytes(img)
     with open(os.path.join(base, IMG_OUT), "wb") as f:
         f.write(img)
     print(f"wrote {IMG_OUT}: {len(img)} bytes "
-          f"(kernel {len(kernel)} bytes at 0x{KERNEL_BYTE_OFFSET:x}, "
+          f"(TDF v0.1: stage2@{STAGE2_LBA_HDD}, system partition TFSS@"
+          f"{TSP_FIRST} holding kernel ({len(kernel)} bytes) + userarc, "
           f"userarc signed ed25519 TVSG + TFSC)")
 
     iso = build_iso(stage1, stage2, kernel, user_blob)

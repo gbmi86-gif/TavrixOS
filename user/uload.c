@@ -11,6 +11,7 @@
  * 16 KiB user stack at 0x11000000 + i * 0x100000, its own process
  * and a BSP-pinned ring-3 thread.
  */
+#include "../fs/tfsd.h"
 #include "uload.h"
 #include "../fs/ata.h"
 #include "../fs/tdf.h"
@@ -69,6 +70,17 @@ static bool img_loaded;
 #define SIG_RESERVE_SECTORS 4095u      /* last sector of 0x1000 reservation */
 #define TFSC_RESERVE_SECTORS 4080u     /* 0.25.0: 8-sector TFSC window      */
 #define SIG_MAGIC_TVSG      0x47535654u /* "TVSG" little-endian            */
+
+/* TDF v0.1 / drive-C layout: the archive is an ordinary TFSS file,
+ * operation/system/userarc.bin = archive (64 sectors) + TFSC table
+ * (8 sectors) + TVSG record (1 sector). When the file is absent (legacy
+ * raw-partition images) the old raw-LBA reservation is read instead. */
+#define USERFILE_PATH   "operation/system/userarc.bin"
+#define UF_SECTORS      (ULOAD_SECTORS + TFSEC_TABLE_SECT + 1)
+static uint8_t  uf[UF_SECTORS * 512];
+static bool     uf_mode;
+static uint32_t sig_rel  = SIG_RESERVE_SECTORS;
+static uint32_t tfsc_rel = TFSC_RESERVE_SECTORS;
 
 static const uint8_t trusted_pub[32] = {
     0xca, 0x8a, 0x5a, 0x99, 0x8c, 0xac, 0xe1, 0xa3,
@@ -137,14 +149,39 @@ static uint64_t user_img_lba(void) {
     return p ? p->start_lba : USER_IMG_LBA;
 }
 
+/* read `n` sectors at archive-relative sector `rel` from whichever
+ * source this boot settled on */
+static bool userarc_read(uint32_t rel, uint32_t n, void *dst) {
+    if (uf_mode) {
+        if (rel + n > UF_SECTORS)
+            return false;
+        memcpy(dst, uf + (size_t)rel * 512, (size_t)n * 512);
+        return true;
+    }
+    return ata_active() && ata_read_sectors(user_img_lba() + rel, n, dst);
+}
+
+/* try the TFSS file first; false = fall back to the raw reservation */
+static void userarc_select_source(void) {
+    uint32_t n = 0;
+    if (tfsd_mounted() &&
+        tfsd_get(USERFILE_PATH, uf, sizeof(uf), &n) &&
+        n == sizeof(uf)) {
+        uf_mode = true;
+        sig_rel = ULOAD_SECTORS + TFSEC_TABLE_SECT;
+        tfsc_rel = ULOAD_SECTORS;
+        kprintf("[uload] archive from TFSS file %s\n", USERFILE_PATH);
+    }
+}
+
 bool uload_available(void) {
     /* the archive is immutable once on disk: read it once and keep it
        (BUG-019 - every spawn used to re-read 16 KiB from ATA, racing
        tfsd journal flushes under SMP) */
     if (img_loaded)
         return true;
-    if (!ata_active() ||
-        !ata_read_sectors(user_img_lba(), ULOAD_SECTORS, img))
+    userarc_select_source();
+    if (!userarc_read(0, ULOAD_SECTORS, img))
         return false;
     uload_hdr_t *h = (uload_hdr_t *)img;
     if (h->magic != ULOAD_MAGIC || h->version != ULOAD_VERSION ||
@@ -155,8 +192,7 @@ bool uload_available(void) {
      * archive ever runs - the archive is cached (BUG-019), so this
      * check runs exactly once per boot */
     sig_present = sig_ok = false;
-    if (ata_read_sectors(user_img_lba() + SIG_RESERVE_SECTORS, 1,
-                         sig_rec) &&
+    if (userarc_read(sig_rel, 1, sig_rec) &&
         *(uint32_t *)sig_rec == SIG_MAGIC_TVSG) {
         sig_present = true;
         uint32_t alen = *(uint32_t *)(sig_rec + 8);
@@ -176,8 +212,7 @@ bool uload_available(void) {
     /* 0.25.0: per-binary TFSC table - the archive gate stays, this one
      * names the guilty binary on its own signature */
     tfsc_present = false;
-    if (ata_read_sectors(user_img_lba() + TFSC_RESERVE_SECTORS,
-                         TFSEC_TABLE_SECT, tfsc_buf) &&
+    if (userarc_read(tfsc_rel, TFSEC_TABLE_SECT, tfsc_buf) &&
         *(uint32_t *)tfsc_buf == TFSEC_MAGIC) {
         tfsc_present = tfsec_init(tfsc_buf, sizeof(tfsc_buf),
                                   img, ULOAD_SECTORS * 512, trusted_pub);

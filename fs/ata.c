@@ -75,8 +75,12 @@ bool ata_init(void) {
     ata_delay();
 
     uint8_t st = inb(ATA_CMD);
-    if (st == 0)
-        return false;                    /* no device on the bus         */
+    /* 0x00 = nothing answers; 0xFF = floating bus (no IDE controller at
+     * all - every SATA-only/USB machine). With 0xFF the BSY bit reads as
+     * set forever, so the poll below would burn tens of seconds on real
+     * hardware before giving up. */
+    if (st == 0x00 || st == 0xFF)
+        return false;
     if (!wait_not_busy())
         return false;
     st = inb(ATA_CMD);

@@ -119,8 +119,14 @@ static void refresh_sysinfo(void) {
 
 void store_init(void) {
     on_disk = tfsd_mount();
-    if (!on_disk || tfsd_fresh_format())
-        seed_static();                   /* fresh backend: seed files     */
+    /* seed on a fresh backend OR on the first boot of a pre-built volume
+       (mkimage ships the system drive with only kernel + userarc inside).
+       "sysinfo" is rewritten at the end of every boot, so its absence
+       means no boot has completed on this volume yet. */
+    uint32_t probe_len = 0;
+    if (!on_disk || tfsd_fresh_format() ||
+        !tfsd_size("sysinfo", &probe_len))
+        seed_static();
     seed_layout();                       /* 0.33.0: drive layout, always */
     refresh_sysinfo();                   /* regenerated on every boot     */
 }

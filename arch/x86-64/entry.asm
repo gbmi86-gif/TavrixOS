@@ -19,6 +19,27 @@ _start:
     mov dx, 0x3F8                    ; raw 'K' to COM1: proves the kernel
     mov al, 'K'                      ; actually starts executing
     out dx, al
+    ; screen-visible proof (blue block right of stage2's green one): needs
+    ; no stack, no .bss. fb fields come straight from bootinfo at 0x7000.
+    cmp dword [0x7000 + 56], 0
+    je .nomark
+    mov edi, [0x7000 + 72]
+    and edi, 0x1FFFFF
+    mov rsi, 0xFFFFFFFFBF400000
+    add rdi, rsi
+    add rdi, 40 * 4
+    mov r8d, [0x7000 + 68]
+    mov edx, 16
+.mrow:
+    mov rsi, rdi
+    mov ecx, 32
+    mov eax, 0x000000FF
+    rep stosd
+    mov rdi, rsi
+    add rdi, r8
+    dec edx
+    jnz .mrow
+.nomark:
     lea rdi, [rel __bss_start]
     lea rcx, [rel __bss_end]
     sub rcx, rdi

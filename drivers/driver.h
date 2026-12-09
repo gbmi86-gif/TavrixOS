@@ -12,6 +12,7 @@
  *   net_e1000.c  Intel e1000 NIC driver      (PCI MMIO, init/status)
  *   sata_ahci.c  AHCI controller skeleton    (PCI probe, honest stub)
  *   usb_uhci.c   USB controller skeleton     (PCI probe, honest stub)
+ *   gpu.c        display controller driver   (all-bus scan, BAR sizing, boot LFB)
  *
  * A driver claims a device via probe(), brings it online via start()
  * and may register itself with the block layer. The device manager
@@ -126,5 +127,6 @@ extern driver_t drv_e1000;
 extern driver_t drv_ahci;
 extern driver_t drv_usb;
 extern driver_t drv_uvc;
+extern driver_t drv_gpu;
 
 #endif /* TAVRIX_DRIVERS_DRIVER_H */

@@ -194,14 +194,15 @@ def tfsc_table(archive: bytes) -> bytes:
     return bytes(out)
 
 
-def stamp_tfsc_bytes(img: bytearray) -> bytearray:
+def stamp_tfsc_bytes(img: bytearray,
+                     start_lba: int = USERARC_START_LBA) -> bytearray:
     """stamp the per-binary TFSC table into a raw image (tavrix.img /
     tavrix.iso); lives at USERARC LBA 4080, 8 sectors, right before the
     TVSG record at 4095."""
-    off = (USERARC_START_LBA + TFSC_REL_LBA) * 512
+    off = (start_lba + TFSC_REL_LBA) * 512
     if len(img) < off + 4096:
         img.extend(b"\x00" * (off + 4096 - len(img)))
-    aoff = USERARC_START_LBA * 512
+    aoff = start_lba * 512
     img[off:off + 4096] = tfsc_table(img[aoff:aoff + ARCHIVE_LEN])
     return img
 
@@ -229,16 +230,17 @@ def sig_record(archive: bytes) -> bytes:
     return bytes(rec)
 
 
-def stamp_bytes(img: bytearray) -> bytearray:
+def stamp_bytes(img: bytearray,
+                start_lba: int = USERARC_START_LBA) -> bytearray:
     """stamp the sig sector into a raw image (tavrix.img / tavrix.iso);
     the record lives at the LAST sector of the USERARC reservation, both
     layouts put the archive at LBA 0x18000 (512B media)."""
-    off = (USERARC_START_LBA + USERARC_SIZE_LBA - 1) * 512
+    off = (start_lba + USERARC_SIZE_LBA - 1) * 512
     if len(img) < off + 512:
         # the ISO layout ends near the archive - extend to the record
         # (trailing bytes are inert for El Torito / QEMU raw reading)
         img.extend(b"\x00" * (off + 512 - len(img)))
-    aoff = USERARC_START_LBA * 512
+    aoff = start_lba * 512
     img[off:off + 512] = sig_record(img[aoff:aoff + ARCHIVE_LEN])
     return img
 

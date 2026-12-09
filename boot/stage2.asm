@@ -25,17 +25,25 @@
 ;   0x7C00 stage1 (transient)    0x7E00..0x8DFF this code
 ;   0x9080 drive params buffer   0x10000..0x1FFFF kernel read buffer
 ;
-; Disk region map (raw HDD image, 512-byte LBAs):
+; Disk region map (raw HDD image, 512-byte LBAs, TDF v0.1 partition map):
 ;   LBA 0            stage1 MBR (512 B)
-;   LBA 1..8         stage2 (4 KiB)
-;   LBA 9..0xFFFF    bootloader/BIOS compatibility zone - never touched
-;                    (future boot modules, a backup stage2 mirror, or an
-;                     embedded GRUB/GPT layer all live here; the kernel
-;                     can never overlap them by construction)
-;   LBA 0x10000      kernel image region (byte 32 MiB), consumed in
-;                    64 KiB slice reads; space above the kernel is free
-; On cdrom media the same byte offset resolves to ISO LBA 16384 via the
-; live block size reported by int 13h AH=48h.
+;   LBA 1            TDF primary header      (signature "TAVRIXTD", CRC32C)
+;   LBA 2..129       TDF primary directory   (512 x 128 B entries, 64 KiB)
+;   LBA 130..137     stage2 (4 KiB)
+;   LBA 138..2047    reserved bootloader zone (never a partition)
+;   LBA 2048..       partitions, 1 MiB aligned. The OS lives in ONE system
+;                    partition (type TSP, "drive C") formatted TFSS; the
+;                    kernel is an ordinary file inside it. Further
+;                    partitions are user data volumes.
+;   last 129 LBAs    TDF backup directory + header (used when the primary
+;                    copy fails its CRC check)
+; Finding the kernel (option B, "boot record"): the TSP partition is
+; located through the TDF directory; its first LBA + 1 holds a 512-byte
+; TFSS boot record (second copy at first LBA + 9) naming the kernel
+; file's first 4K block and byte size (the file is contiguous) and its
+; CRC32C. The loaded image is verified against that CRC before the jump.
+; On cdrom media there is no TDF: the same byte offset (32 MiB) resolves
+; to ISO LBA 16384 via the live block size from int 13h AH=48h.
 ;
 ; Assembled with: nasm -f bin -DKERNEL_SIZE=<bytes> stage2.asm -o stage2.bin
 
@@ -56,7 +64,7 @@ PD_LOW_ADDR     equ 0x5000
 MMAP_ADDR       equ 0x6000
 BOOTINFO_ADDR   equ 0x7000
 STACK_TOP       equ 0x7D00
-DPB_ADDR        equ 0x9080
+DPB_ADDR        equ 0x9080       ; > stage2 end (0x8E00)
 KB_BUF          equ 0x10000
 KERNEL_PHYS     equ 0x100000
 KERNEL_OFFSET   equ 0x2000000        ; kernel region byte offset: 32 MiB.
@@ -64,6 +72,13 @@ KERNEL_OFFSET   equ 0x2000000        ; kernel region byte offset: 32 MiB.
                                      ; BIOS/bootloader zone (see region map
                                      ; above); the kernel never reads them.
 STAGE2_SIZE     equ 4096
+
+; TSP (system partition) type UUID 8f5d3d10-5a76-4e11-9000-000000000001 (canonical
+; byte order, read as little-endian dwords)
+KERNEL_UUID0    equ 0x103D5D8F
+KERNEL_UUID1    equ 0x114E765A
+KERNEL_UUID2    equ 0x00000090
+KERNEL_UUID3    equ 0x01000000
 
 ; page attribute bits
 PAGE_PRESENT    equ 0x01
@@ -138,52 +153,42 @@ stage2_entry:
     call trace
     call setup_pages
 
-    ; enter long mode straight from the 16-bit CS: NASM's bits-16 encodings
-    ; stay valid once PE is on (a 16-bit CPL0 code segment), and every 32-bit
-    ; register access gets the 66 prefix, so no CS reload is needed.
-    cli                              ; BIOS handlers re-enabled IF (int13h);
-                                     ; a PIT IRQ while CR0.PE flips on would
-                                     ; fault through the real-mode IVT
-    mov al, 'A'
-    call putc_serial
-    ; Re-arm OUR GDT before any protected-mode segment reload: the VBE
-    ; 4F02 mode set runs a BIOS protected-mode trampoline that swaps GDTR
-    ; to its own GDT and never restores ours. DS still has a base-0 cache
-    ; here, so [gdtdesc] resolves to its absolute linear address.
-    lgdt [gdtdesc]
+    ; REAL-HARDWARE FIX: never enable paging/LME while CS is still the stale
+    ; real-mode cache. QEMU tolerates it, real silicon does not reliably.
+    ; Canonical path: real -> 32-bit protected (far jump reloads CS from the
+    ; 0x18 code descriptor) -> long mode (far jump to 0x08).
+    cli                              ; BIOS int13h may have re-enabled IF
+    lgdt [gdtdesc]                   ; re-arm OUR GDT (VBE 4F02 swaps GDTR);
+                                     ; DS is a base-0 real segment here
     mov eax, cr0
     or  eax, 1                       ; CR0.PE
     mov cr0, eax
-    mov al, 'B'
-    call putc_serial
-    mov bx, 0x10                     ; flat data segments
-    mov ds, bx
-    mov es, bx
-    mov ss, bx
-    mov esp, STACK_TOP               ; long-mode push/pop uses full RSP: the
-                                     ; high bits must be zero or the kernel
-                                     ; stack lands in unmapped memory (#PF)
+    jmp 0x18:pm_entry                ; serialising far jump -> 32-bit CS
+
+bits 32
+pm_entry:
+    mov ax, 0x10                     ; flat data selector for every segment
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+    mov esp, STACK_TOP
     mov eax, PML4_ADDR
     mov cr3, eax                     ; page table root
-    mov al, 'C'
-    call putc_serial
     mov eax, cr4
     or  eax, 1 << 5                  ; CR4.PAE
     mov cr4, eax
-    mov al, 'D'
-    call putc_serial
     mov ecx, 0xC0000080              ; IA32_EFER
     rdmsr
     or  eax, 1 << 8                  ; EFER.LME
     wrmsr
-    mov al, 'E'
-    call putc_serial
     mov eax, cr0
-    or  eax, 0x80000001              ; CR0.PG | CR0.PE
+    or  eax, 0x80000000              ; CR0.PG (PE already set)
     mov cr0, eax
-    mov al, 'F'
-    call putc_serial
     jmp 0x08:lm_entry                ; enter 64-bit mode
+
+bits 16
 
 ; ---- BIOS helpers ----------------------------------------------------------
 ; putc_serial: raw COM1 output (works even after BIOS calls are risky).
@@ -354,8 +359,16 @@ vbe_probe:
     jb .done
 
     mov ax, [es:di+14]              ; mode list offset
-    mov [vbe_list_off], ax
+    mov [vbe_list0_off], ax
     mov ax, [es:di+16]              ; mode list segment
+    mov [vbe_list0_seg], ax
+    mov byte [vbe_pass], 0          ; pass 0: exactly 1024x768
+                                    ; pass 1: >= 800x600
+                                    ; pass 2: >= 640x480 (fallback)
+.pass:
+    mov ax, [vbe_list0_off]
+    mov [vbe_list_off], ax
+    mov ax, [vbe_list0_seg]
     mov [vbe_list_seg], ax
 
 .scan:
@@ -368,8 +381,10 @@ vbe_probe:
     mov [vbe_list_off], si
     xor ax, ax
     mov es, ax
-    cmp bx, 0xFFFF                  ; list terminator
-    je .done
+    cmp bx, 0xFFFF                  ; list terminator -> next pass
+    je .nextpass
+    cmp bx, 0x0100                  ; real VBE modes only (>= 100h)
+    jb .scan
     mov cx, bx
     mov di, VBE_MODE_BUF
     mov ax, 0x4F01                  ; get mode info
@@ -377,22 +392,59 @@ vbe_probe:
     cmp ax, 0x004F
     jne .scan
 
-    test word [es:di+0], 0x0091     ; supported | graphics | LFB
-    jz .scan
+    mov ax, [es:di+0]               ; supported | graphics | LFB: ALL three
+    and ax, 0x0091                  ; (a plain TEST passed on ANY bit)
+    cmp ax, 0x0091
+    jne .scan
     cmp byte [es:di+25], 32         ; 32 bpp
     jb .scan
-    cmp word [es:di+18], 800        ; width >= 800
+    cmp byte [es:di+35], 16         ; blue field at bit 16 = BGR layout:
+    je  .scan                       ; the canvas writes xRGB, skip it
+    movzx eax, word [es:di+18]      ; width
+    movzx edx, word [es:di+20]      ; height
+    cmp byte [vbe_pass], 0
+    jne .pass_not0
+    cmp eax, 1024
+    jne .scan
+    cmp edx, 768
+    jne .scan
+    jmp .size_ok
+.pass_not0:
+    cmp byte [vbe_pass], 1
+    jne .pass2
+    cmp eax, 800
     jb .scan
-    cmp word [es:di+20], 600        ; height >= 600
+    cmp edx, 600
     jb .scan
+    jmp .size_ok
+.pass2:
+    cmp eax, 640
+    jb .scan
+    cmp edx, 480
+    jb .scan
+.size_ok:
+    movzx eax, word [es:di+16]      ; pitch * height must fit the 12 MiB
+    movzx edx, word [es:di+20]      ; early LFB window (6 PD entries) even
+    mul edx                         ; when the LFB is not 2 MiB aligned
+    cmp eax, 0x800000               ; <= 8 MiB (1920x1080x32 = 8.3 MB ok)
+    ja .scan
+    cmp dword [es:di+40], 0         ; needs a real LFB address
+    je .scan
 
     mov bx, cx
     or bx, 0x4000                   ; LFB bit
     mov ax, 0x4F02                  ; set the mode
     int 0x10
     cmp ax, 0x004F
-    jne .done
-
+    jne .scan_after_fail            ; this mode failed: keep looking
+    jmp .set_ok
+.scan_after_fail:
+    xor ax, ax
+    mov es, ax
+    jmp .scan
+.set_ok:
+    xor ax, ax
+    mov es, ax
     mov dword [BOOTINFO_ADDR+56], 1
     movzx eax, word [es:di+18]      ; width
     mov [BOOTINFO_ADDR+60], eax
@@ -403,9 +455,17 @@ vbe_probe:
     mov eax, [es:di+40]             ; linear framebuffer physical
     mov [BOOTINFO_ADDR+72], eax
     mov dword [BOOTINFO_ADDR+76], 0
+    ret
+.nextpass:
+    inc byte [vbe_pass]
+    cmp byte [vbe_pass], 3
+    jb  .pass
 .done:
     ret
 
+vbe_list0_seg: dw 0
+vbe_list0_off: dw 0
+vbe_pass:      db 0
 vbe_list_seg: dw 0
 vbe_list_off: dw 0
 
@@ -418,7 +478,8 @@ write_bootinfo:
     mov dword [BOOTINFO_ADDR+12], 0
     mov dword [BOOTINFO_ADDR+16], KERNEL_PHYS
     mov dword [BOOTINFO_ADDR+20], 0
-    mov dword [BOOTINFO_ADDR+24], (KERNEL_SIZE & 0xFFFFFFFF)
+    mov eax, [kernel_size]
+    mov [BOOTINFO_ADDR+24], eax
     mov dword [BOOTINFO_ADDR+28], 0
     mov dword [BOOTINFO_ADDR+32], PML4_ADDR
     mov dword [BOOTINFO_ADDR+36], 0
@@ -540,13 +601,28 @@ go_unreal:
 ; rep movsd copies them above 1 MiB.
 load_kernel:
     mov dword [copied], 0
-    ; initial media LBA = KERNEL_OFFSET / block_size
     movzx eax, word [block_size]
     mov ecx, eax
+    cmp dword [media_type], BOOT_MEDIA_HDD
+    jne .legacy_lba
+    ; HDD: the kernel partition comes from the TDF v0.1 directory
+    cmp ecx, 512
+    jne .tdf_fail                    ; TDF LBAs are 512-byte logical sectors
+    call tdf_locate                  ; the TSP partition (system drive)
+    jc  .tdf_fail
+    call tfss_boot_record            ; kernel LBA/size/CRC32C from TFSS
+    jc  .tdf_fail
+    mov ecx, 512                     ; (the helpers clobber ECX)
+    mov word [dap2+4], 0             ; tdf_read retargeted the shared DAP:
+    mov word [dap2+6], KB_BUF >> 4   ; put the kernel read buffer back
+    jmp .lba_ready
+.legacy_lba:
+    ; optical media: initial LBA = KERNEL_OFFSET / block_size
     mov eax, KERNEL_OFFSET
     xor edx, edx
     div ecx
     mov [cur_lba], eax
+.lba_ready:
     ; blocks per chunk: 63 sectors is the lowest common int13h extended-read
     ; cap across real BIOSes (AMI/Award historically stop at 63 even though
     ; the DAP field allows 127); two chunked reads still move the kernel fast
@@ -564,7 +640,7 @@ load_kernel:
 .chunk:
     mov al, '*'
     call putc_serial
-    mov ebp, KERNEL_SIZE
+    mov ebp, [kernel_size]
     sub ebp, [copied]
     jz  .done
     mov eax, [blocks_max]
@@ -630,7 +706,24 @@ load_kernel:
     mov ds, bx
     jmp .chunk
 .done:
+    cmp dword [media_type], BOOT_MEDIA_HDD
+    jne .ret
+    call verify_kernel               ; the image must match the record
+    jc  .crc_fail
+.ret:
     ret
+.crc_fail:
+    xor bx, bx
+    mov ds, bx
+    mov si, msg_crcfail
+    call puts
+    jmp .halt
+.tdf_fail:
+    xor bx, bx
+    mov ds, bx
+    mov si, msg_tdffail
+    call puts
+    jmp .halt
 .read_error:
     xor bx, bx
     mov ds, bx
@@ -639,6 +732,382 @@ load_kernel:
 .halt:
     hlt
     jmp .halt
+
+; ---- TDF v0.1 partition lookup ---------------------------------------------
+; Finds the first directory entry whose type UUID is TSP (the system
+; partition) and returns its first LBA in EAX ([tdf_first]/[tdf_last]). Everything is verified before it is trusted:
+;   header : signature, version 0.1, geometry fields, CRC32C
+;   dir    : 64 KiB CRC32C against the header
+;   entry  : CRC32C, 32-bit LBAs, inside the usable range
+; The primary copy (LBA 1 / 2..129) is tried first, then the backup copy
+; at the end of the disk. Drive: 512-byte logical sectors (checked by
+; the caller). Clobbers everything except SS:SP.
+;
+; Buffers: header sector at 0x0F00:0 (linear 0xF000), directory at
+; 0x1000:0 (linear 0x10000, 64 KiB = KB_BUF, free until the kernel copy).
+TDF_HDR_SEG     equ 0x0F00
+TDF_DIR_SEG     equ 0x1000
+TDF_ENTRIES     equ 512
+TDF_DIR_SECTORS equ 128
+
+; tdf_read: EAX = LBA (low dword), CX = sector count, BX = buffer segment
+; (offset 0). CF=1 on failure after 3 attempts with a controller reset.
+tdf_read:
+    xor dx, dx
+    mov ds, dx                       ; BIOS + our variables want real DS
+    mov es, dx
+    mov [dap2+2], cx
+    mov word [dap2+4], 0
+    mov [dap2+6], bx
+    mov [dap2+8], eax
+    mov dword [dap2+12], 0
+    mov byte [tdf_tries], 3
+.again:
+    mov si, dap2
+    mov ah, 0x42
+    mov dl, [boot_drive]
+    int 0x13
+    jnc .ok
+    xor ax, ax                       ; reset disk system, then retry
+    mov dl, [boot_drive]
+    int 0x13
+    dec byte [tdf_tries]
+    jnz .again
+    stc
+    ret
+.ok:
+    clc
+    ret
+
+; crc32c_update: running CRC in EAX over CX bytes at FS:SI (reflected
+; CRC-32C, polynomial 0x82F63B78). Init (0xFFFFFFFF) and final xor are
+; the caller's job so a CRC can be fed in several pieces.
+crc32c_update:
+    push dx
+.byte:
+    xor al, [fs:si]
+    inc si
+    mov dx, 8
+.bit:
+    shr eax, 1
+    jnc .nx
+    xor eax, 0x82F63B78
+.nx:
+    dec dx
+    jnz .bit
+    loop .byte
+    pop dx
+    ret
+
+; crc32c_zero4: feed four zero bytes (the CRC field itself) into EAX
+crc32c_zero4:
+    push fs
+    push si
+    push cx
+    xor cx, cx
+    mov fs, cx
+    mov si, tdf_zero4
+    mov cx, 4
+    call crc32c_update
+    pop cx
+    pop si
+    pop fs
+    ret
+
+; tdf_try_copy: validate ONE copy. In: [tdf_hdr_lba] (header LBA).
+; Out: CF=0 and EAX = kernel first LBA, or CF=1 (copy unusable).
+; Sets [tdf_total] from a valid header.
+tdf_try_copy:
+    mov eax, [tdf_hdr_lba]
+    mov cx, 1
+    mov bx, TDF_HDR_SEG
+    call tdf_read
+    jc  .bad
+    mov ax, TDF_HDR_SEG
+    mov fs, ax
+    cmp dword [fs:0], 0x52564154     ; "TAVR"
+    jne .bad
+    cmp dword [fs:4], 0x44545849     ; "IXTD"
+    jne .bad
+    cmp word [fs:8], 0               ; version major 0
+    jne .bad
+    cmp word [fs:10], 1              ; version minor 1
+    jne .bad
+    cmp dword [fs:12], 512           ; header size
+    jne .bad
+    cmp dword [fs:16], 0             ; flags
+    jne .bad
+    cmp dword [fs:40], 0             ; total LBAs: high dword must be 0
+    jne .bad
+    cmp dword [fs:44], 512           ; sector size
+    jne .bad
+    cmp dword [fs:48], TDF_ENTRIES
+    jne .bad
+    cmp dword [fs:52], 128           ; entry size
+    jne .bad
+    cmp dword [fs:56], 2             ; primary directory LBA
+    jne .bad
+    cmp dword [fs:64], TDF_DIR_SECTORS
+    jne .bad
+    ; header CRC32C: bytes 0..107, four zero bytes, bytes 112..511
+    mov eax, 0xFFFFFFFF
+    xor si, si
+    mov cx, 108
+    call crc32c_update
+    call crc32c_zero4
+    mov bx, TDF_HDR_SEG              ; (BX, not AX: EAX holds the CRC)
+    mov fs, bx
+    mov si, 112
+    mov cx, 400
+    call crc32c_update
+    not eax
+    mov bx, TDF_HDR_SEG
+    mov fs, bx
+    cmp eax, [fs:108]
+    jne .bad
+    mov eax, [fs:36]                 ; total LBAs of THIS table
+    mov [tdf_total], eax
+    cmp eax, 2048 + 129 + 1          ; room for metadata + usable space
+    jbe .bad
+    cmp dword [tdf_hdr_lba], 1       ; the backup header must be the very
+    je  .primary_hdr                 ; last sector of the table's disk
+    inc dword [tdf_hdr_lba]          ; (total == header LBA + 1)
+    cmp eax, [tdf_hdr_lba]
+    pushf
+    dec dword [tdf_hdr_lba]
+    popf
+    jne .bad
+.primary_hdr:
+    ; directory LBA: primary = 2, backup = header LBA - 128
+    mov eax, 2
+    cmp dword [tdf_hdr_lba], 1
+    je  .dirlba
+    mov eax, [tdf_hdr_lba]
+    sub eax, TDF_DIR_SECTORS
+.dirlba:
+    mov [tdf_dir_lba], eax
+    ; read the 64 KiB directory in four 32-sector chunks
+    mov word [tdf_chunk], 0
+.chunk:
+    movzx edx, word [tdf_chunk]
+    mov eax, edx
+    shl eax, 5                       ; * 32 sectors
+    add eax, [tdf_dir_lba]
+    mov bx, dx
+    shl bx, 10                       ; * 0x400 paragraphs (16 KiB)
+    add bx, TDF_DIR_SEG
+    mov cx, 32
+    call tdf_read
+    jc  .bad
+    inc word [tdf_chunk]
+    cmp word [tdf_chunk], 4
+    jb  .chunk
+    ; directory CRC32C over all 64 KiB (two 32 KiB halves, one segment each)
+    mov eax, 0xFFFFFFFF
+    mov bx, TDF_DIR_SEG
+    mov fs, bx
+    xor si, si
+    mov cx, 0x8000
+    call crc32c_update
+    mov bx, TDF_DIR_SEG + 0x800
+    mov fs, bx
+    xor si, si
+    mov cx, 0x8000
+    call crc32c_update
+    not eax
+    mov bx, TDF_HDR_SEG
+    mov fs, bx
+    cmp eax, [fs:112]
+    jne .bad
+    ; scan the 512 entries for the kernel type UUID
+    mov word [tdf_idx], 0
+    mov bx, TDF_DIR_SEG
+.scan:
+    mov fs, bx
+    cmp dword [fs:0],  KERNEL_UUID0
+    jne .next
+    cmp dword [fs:4],  KERNEL_UUID1
+    jne .next
+    cmp dword [fs:8],  KERNEL_UUID2
+    jne .next
+    cmp dword [fs:12], KERNEL_UUID3
+    jne .next
+    ; candidate: verify the entry CRC32C (bytes 0..119, zero4, 124..127)
+    mov eax, [fs:32]                 ; first LBA (low)
+    mov [tdf_first], eax
+    mov eax, [fs:40]                 ; last LBA (low)
+    mov [tdf_last], eax
+    cmp dword [fs:36], 0             ; first LBA high dword
+    jne .bad
+    cmp dword [fs:44], 0             ; last LBA high dword
+    jne .bad
+    mov eax, 0xFFFFFFFF
+    xor si, si
+    mov cx, 120
+    call crc32c_update
+    call crc32c_zero4
+    mov si, 124
+    mov cx, 4
+    call crc32c_update
+    not eax
+    cmp eax, [fs:120]
+    jne .bad
+    ; geometry sanity: inside the usable range, big enough for the kernel
+    mov eax, [tdf_first]
+    cmp eax, 2048
+    jb  .bad
+    mov ecx, [tdf_last]
+    cmp ecx, eax
+    jb  .bad
+    mov edx, [tdf_total]
+    sub edx, 130                     ; last usable LBA = total - 130
+    cmp ecx, edx
+    ja  .bad
+    clc
+    ret
+.next:
+    add bx, 8                        ; 128-byte entry = 8 paragraphs
+    inc word [tdf_idx]
+    cmp word [tdf_idx], TDF_ENTRIES
+    jb  .scan
+.bad:
+    stc
+    ret
+
+tdf_locate:
+    mov dword [tdf_total], 0
+    mov dword [tdf_hdr_lba], 1       ; primary copy first
+    call tdf_try_copy
+    jnc .done
+    ; backup copy: its header is the LAST sector of the table's disk. The
+    ; primary may be unreadable, so fall back to the BIOS disk size.
+    mov eax, [tdf_total]
+    test eax, eax
+    jnz .have_total
+    xor ax, ax
+    mov ds, ax
+    cmp dword [DPB_ADDR+20], 0       ; BIOS total sectors, high dword
+    jne .fail
+    mov eax, [DPB_ADDR+16]           ; BIOS total sectors, low dword
+.have_total:
+    cmp eax, 2048 + 129 + 1
+    jbe .fail
+    dec eax
+    mov [tdf_hdr_lba], eax
+    call tdf_try_copy
+    jnc .done
+.fail:
+    stc
+.done:
+    pushf
+    xor bx, bx
+    mov ds, bx
+    mov es, bx
+    popf
+    ret
+
+; ---- TFSS boot record + kernel verification --------------------------------
+; Boot record (512 B) at TSP first LBA + 1, mirror at first LBA + 9
+; (4K block 1 of the filesystem): the sectors behind each superblock are
+; unused by TFSS, so the record can never collide with filesystem data.
+;   +0  "TBR1"  +4 u32 version (1)  +8 u32 first 4K block of the kernel
+;   file (FS-relative, the file is stored contiguously)  +12 u32 kernel
+;   size in bytes  +16 u32 CRC32C of the kernel bytes  +508 u32 CRC32C of
+;   bytes 0..507.
+; tfss_boot_record: needs [tdf_first]/[tdf_last] from tdf_locate. Sets
+; [cur_lba], [kernel_size], [kernel_crc]. CF=1 when neither copy is valid.
+tfss_boot_record:
+    mov byte [tbr_try], 0
+.try:
+    mov eax, [tdf_first]
+    add eax, 1
+    cmp byte [tbr_try], 0
+    je  .rd
+    add eax, 8                       ; mirror copy: block 1, sector 1
+.rd:
+    mov cx, 1
+    mov bx, TDF_HDR_SEG
+    call tdf_read
+    jc  .nextc
+    mov bx, TDF_HDR_SEG
+    mov fs, bx
+    cmp dword [fs:0], 0x31524254     ; "TBR1"
+    jne .nextc
+    cmp dword [fs:4], 1
+    jne .nextc
+    mov eax, 0xFFFFFFFF
+    xor si, si
+    mov cx, 508
+    call crc32c_update
+    not eax
+    mov bx, TDF_HDR_SEG
+    mov fs, bx
+    cmp eax, [fs:508]
+    jne .nextc
+    mov eax, [fs:8]                  ; first kernel block (FS-relative)
+    cmp eax, 42                      ; below the TFSS data area = bogus
+    jb  .nextc
+    cmp eax, 0x10000000
+    jae .nextc
+    mov ecx, [fs:12]                 ; kernel size
+    test ecx, ecx
+    jz  .nextc
+    cmp ecx, 0x1000000               ; > 16 MiB: not a kernel we can map
+    ja  .nextc
+    shl eax, 3                       ; block -> sector
+    add eax, [tdf_first]
+    jc  .nextc
+    mov edx, ecx
+    add edx, 511
+    shr edx, 9                       ; kernel sectors
+    add edx, eax
+    jc  .nextc
+    dec edx                          ; last kernel sector
+    cmp edx, [tdf_last]
+    ja  .nextc                       ; must stay inside the partition
+    mov [cur_lba], eax
+    mov [kernel_size], ecx
+    mov ecx, [fs:16]
+    mov [kernel_crc], ecx
+    clc
+    ret
+.nextc:
+    inc byte [tbr_try]
+    cmp byte [tbr_try], 2
+    jb  .try
+    stc
+    ret
+
+; verify_kernel: CRC32C of the image copied to KERNEL_PHYS against the
+; boot record. CF=1 on mismatch. Runs in unreal mode (flat 32-bit data).
+verify_kernel:
+    call restore_flat
+    mov esi, KERNEL_PHYS
+    mov ecx, [kernel_size]
+    mov eax, 0xFFFFFFFF
+.byte:
+    xor al, [esi]
+    inc esi
+    mov dx, 8
+.bit:
+    shr eax, 1
+    jnc .nx
+    xor eax, 0x82F63B78
+.nx:
+    dec dx
+    jnz .bit
+    dec ecx
+    jnz .byte
+    not eax
+    xor bx, bx
+    mov ds, bx
+    cmp eax, [kernel_crc]
+    jne .bad
+    clc
+    ret
+.bad:
+    stc
+    ret
 
 ; setup_pages: identity map 0..8 MiB, kernel window at -2 GiB
 setup_pages:
@@ -681,19 +1150,23 @@ setup_pages:
     add edi, 8
     loop .highfill
 
-    ; VBE LFB -> 0xFFFFFFFFBF400000 via two free 2 MiB entries at the top
-    ; of PD_HIGH (kernel window covers phys 0..64 MiB = entries 0..31, so
-    ; 506/507 are free). No extra PD table needed (4 KB alignment trap).
+    ; VBE LFB -> 0xFFFFFFFFBF400000 via the six free 2 MiB entries at the
+    ; top of PD_HIGH (kernel window = entries 0..31, so 506..511 are free =
+    ; 12 MiB). The LFB start is NOT necessarily 2 MiB aligned: the kernel
+    ; adds (fb_phys & 0x1FFFFF) to the virtual base.
     cmp dword [BOOTINFO_ADDR+56], 0
     je .nolfb
     mov eax, [BOOTINFO_ADDR+72]      ; LFB physical (32-bit, below 4 GiB)
     and eax, 0xFFE00000              ; 2 MiB align
-    or eax, PAGE_PRESENT | PAGE_WRITE | PAGE_HUGE
-    mov [PD_HIGH_ADDR + 506*8], eax
-    mov dword [PD_HIGH_ADDR + 506*8 + 4], 0
+    or  eax, PAGE_PRESENT | PAGE_WRITE | PAGE_HUGE
+    mov edi, PD_HIGH_ADDR + 506*8
+    mov ecx, 6
+.lfbfill:
+    mov [edi], eax
+    mov dword [edi+4], 0
     add eax, 0x200000
-    mov [PD_HIGH_ADDR + 507*8], eax
-    mov dword [PD_HIGH_ADDR + 507*8 + 4], 0
+    add edi, 8
+    loop .lfbfill
 .nolfb:
     ret
 
@@ -711,6 +1184,9 @@ lm_entry:
     mov fs, ax
     mov gs, ax
     mov rsp, STACK_TOP
+    mov eax, 0x0000FF00              ; green block: stage2 reached long mode
+    xor ebx, ebx
+    call paint_marker64
     mov edi, BOOTINFO_ADDR           ; kernel argument 0: bootinfo (phys)
     mov rax, 0xFFFFFFFF80100000      ; kernel higher-half entry
     jmp rax
@@ -732,6 +1208,30 @@ putc64:
     pop rdx
     ret
 
+; paint_marker64: 32x16 px block at the LFB origin (EAX = 0x00RRGGBB colour,
+; EBX = x offset in pixels). Screen-visible boot progress for machines with
+; no serial port, where BIOS text is gone once long mode is entered.
+paint_marker64:
+    cmp dword [BOOTINFO_ADDR+56], 0
+    je .none
+    mov edi, [BOOTINFO_ADDR+72]
+    and edi, 0x1FFFFF
+    mov rdx, 0xFFFFFFFFBF400000
+    add rdi, rdx
+    lea rdi, [rdi + rbx*4]
+    mov r8d, [BOOTINFO_ADDR+68]      ; pitch
+    mov edx, 16
+.row:
+    push rdi
+    mov ecx, 32
+    rep stosd
+    pop rdi
+    add rdi, r8
+    dec edx
+    jnz .row
+.none:
+    ret
+
 halt64:
     cli
 .h:
@@ -745,6 +1245,8 @@ msg_crlf:     db 13, 10, 0
 msg_kernel:   db "loading kernel", 13, 10, 0
 msg_lm:       db "entering long mode", 13, 10, 0
 msg_readfail: db "stage2: read error", 13, 10, 0
+msg_tdffail:  db "stage2: TDF/TFSS boot record invalid or no system partition", 13, 10, 0
+msg_crcfail:  db "stage2: kernel image CRC32C mismatch", 13, 10, 0
 msg_a20fail:  db "stage2: A20 gate failed", 13, 10, 0
 
 boot_drive:  db 0
@@ -757,6 +1259,18 @@ blocks_max:  dd 0
 blocks:      dd 0
 chunk_len:   dd 0
 copied:      dd 0
+kernel_size: dd KERNEL_SIZE          ; HDD: replaced by the boot record
+kernel_crc:  dd 0
+tbr_try:     db 0
+tdf_total:   dd 0
+tdf_hdr_lba: dd 0
+tdf_dir_lba: dd 0
+tdf_first:   dd 0
+tdf_last:    dd 0
+tdf_chunk:   dw 0
+tdf_idx:     dw 0
+tdf_tries:   db 0
+tdf_zero4:   dd 0
 
 ; Disk Address Packet used for the chunked kernel reads
 align 8

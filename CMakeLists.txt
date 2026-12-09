@@ -70,6 +70,7 @@ set(KERNEL_SOURCES
     drivers/sata_ahci.c
     drivers/usb_uhci.c
     drivers/uvc_cam.c
+    drivers/gpu.c
     fs/ramfs.c
     fs/store.c
     user/syscall.c

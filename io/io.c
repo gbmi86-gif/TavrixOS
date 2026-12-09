@@ -2,6 +2,8 @@
  * Everything is polled/written directly; interrupts only feed the
  * keyboard ring buffer via io/interrupts.c.
  */
+#include "../ui/ui_gfx.h"
+#include "../video/video.h"
 #include "io/io.h"
 #include "io/interrupts.h"
 #include "../cpu/spinlock.h"
@@ -70,12 +72,38 @@ static uint8_t vga_attr = 0x0F;      /* white on black */
 
 static volatile uint16_t *const vga = (volatile uint16_t *)0xB8000;
 
+/* When the bootloader left a VBE graphics mode on, the VGA text buffer is
+ * not scanned out at all - kernel log lines written only to 0xB8000 are
+ * invisible (a real machine without a serial cable then looks dead at
+ * "entering long mode"). Mirror the console onto the framebuffer grid
+ * (ui_gfx) until Gem/the splash takes the screen over. */
+static inline bool fb_mirror(void) {
+    return ui_gfx_active() && !video_active();
+}
+
+/* Text shadow: the VGA text window cannot be read back in a graphics mode
+ * (it returns 0xFF.. garbage), so every write is kept here first and the
+ * framebuffer mirror + scrolling work from this copy only. */
+static uint16_t vshadow[VGA_ROWS * VGA_COLS];
+
+static void fb_mirror_all(void) {
+    for (unsigned r = 0; r < VGA_ROWS; r++)
+        for (unsigned c = 0; c < VGA_COLS; c++) {
+            uint16_t v = vshadow[r * VGA_COLS + c];
+            gfx_cell(r, c, (uint8_t)(v >> 8), (char)(v & 0xFF));
+        }
+}
+
 static void vga_scroll(void) {
     for (size_t r = 1; r < VGA_ROWS; r++)
         for (size_t c = 0; c < VGA_COLS; c++)
-            vga[(r - 1) * VGA_COLS + c] = vga[r * VGA_COLS + c];
+            vshadow[(r - 1) * VGA_COLS + c] = vshadow[r * VGA_COLS + c];
     for (size_t c = 0; c < VGA_COLS; c++)
-        vga[(VGA_ROWS - 1) * VGA_COLS + c] = (uint16_t)(vga_attr << 8 | ' ');
+        vshadow[(VGA_ROWS - 1) * VGA_COLS + c] = (uint16_t)(vga_attr << 8 | ' ');
+    for (size_t i = 0; i < VGA_ROWS * VGA_COLS; i++)       /* write-only  */
+        vga[i] = vshadow[i];
+    if (fb_mirror())
+        fb_mirror_all();
 }
 
 void vga_init(void) {
@@ -84,20 +112,27 @@ void vga_init(void) {
 }
 
 void vga_clear(void) {
-    for (size_t i = 0; i < VGA_COLS * VGA_ROWS; i++)
-        vga[i] = (uint16_t)(vga_attr << 8 | ' ');
+    for (size_t i = 0; i < VGA_COLS * VGA_ROWS; i++) {
+        vshadow[i] = (uint16_t)(vga_attr << 8 | ' ');
+        vga[i] = vshadow[i];
+    }
     vga_row = vga_col = 0;
+    if (fb_mirror())
+        gfx_fill_all(vga_attr);
 }
 
 void vga_cell_at(unsigned row, unsigned col, uint8_t attr, char c) {
     if (row >= VGA_ROWS || col >= VGA_COLS)
         return;
-    vga[(size_t)row * VGA_COLS + col] = (uint16_t)((uint16_t)attr << 8 | (uint8_t)c);
+    vshadow[(size_t)row * VGA_COLS + col] = (uint16_t)((uint16_t)attr << 8 | (uint8_t)c);
+    vga[(size_t)row * VGA_COLS + col] = vshadow[(size_t)row * VGA_COLS + col];
 }
 
 void vga_fill_all(uint8_t attr) {
-    for (size_t i = 0; i < VGA_COLS * VGA_ROWS; i++)
-        vga[i] = (uint16_t)((uint16_t)attr << 8 | ' ');
+    for (size_t i = 0; i < VGA_COLS * VGA_ROWS; i++) {
+        vshadow[i] = (uint16_t)((uint16_t)attr << 8 | ' ');
+        vga[i] = vshadow[i];
+    }
     vga_row = vga_col = 0;
 }
 
@@ -117,7 +152,10 @@ void vga_putc(char c) {
     } else if (c == '\r') {
         vga_col = 0;
     } else {
-        vga[vga_row * VGA_COLS + vga_col] = (uint16_t)(vga_attr << 8 | (uint8_t)c);
+        vshadow[vga_row * VGA_COLS + vga_col] = (uint16_t)(vga_attr << 8 | (uint8_t)c);
+        vga[vga_row * VGA_COLS + vga_col] = vshadow[vga_row * VGA_COLS + vga_col];
+        if (fb_mirror())
+            gfx_cell((unsigned)vga_row, (unsigned)vga_col, vga_attr, c);
         if (++vga_col >= VGA_COLS) { vga_col = 0; vga_row++; }
     }
     if (vga_row >= VGA_ROWS) {

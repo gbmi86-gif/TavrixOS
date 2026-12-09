@@ -14,6 +14,7 @@
 #include <stddef.h>
 
 #define FB_VIRT  0xFFFFFFFFBF400000ull   /* stage2 early map (PD_HIGH[510]) */
+#define FB_WINDOW (12u * 1024 * 1024)    /* PD_HIGH[506..511]           */
 #define GLYPH_W  8
 #define GLYPH_H  16
 #define COLS     80
@@ -44,10 +45,13 @@ static const uint32_t palette[16] = {
 void ui_gfx_init(uint32_t fb_phys, uint32_t w, uint32_t h, uint32_t pitch) {
     if (!fb_phys || w < COLS * GLYPH_W || h < ROWS * GLYPH_H || !pitch)
         return;                          /* keep the text backend       */
+    uint64_t off = fb_phys & 0x1FFFFFu;   /* stage2 maps 2 MiB aligned   */
+    if (off + (uint64_t)pitch * h > FB_WINDOW)
+        return;                          /* would overrun the early map */
     fb_w = w;
     fb_h = h;
     fb_pitch = pitch;
-    fb = (uint32_t *)(uintptr_t)FB_VIRT;
+    fb = (uint32_t *)(uintptr_t)(FB_VIRT + off);
     ox = (w - COLS * GLYPH_W) / 2;
     oy = (h - ROWS * GLYPH_H) / 2;
     gfx_ok = true;

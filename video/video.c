@@ -13,6 +13,7 @@
 #include "boot_logo.h"
 #include "../io/io.h"
 #include "../drivers/driver.h"
+#include "../drivers/gpu.h"
 #include "../memory/page.h"
 #include "../kernel/kernel.h"
 #include "../kernel/kprintf.h"
@@ -43,7 +44,16 @@
 #define LFB_VA_BASE  0xffffcc0000000000ull
 #define LFB_MAP_BYTES (4u * 1024 * 1024)   /* covers up to 1024x768x32  */
 
+/* x86 PTE cache bits: the LFB is device memory, map it uncached (UC) -
+ * correct on every CPU without per-core PAT programming */
+#define PAGE_PWT 0x008u
+#define PAGE_PCD 0x010u
+
 static bool     dispi_ok;                  /* ID register answered      */
+static bool     lfb_ok;                    /* bootloader VBE LFB usable */
+static bool     lfb_mapped;                /* its pages are mapped      */
+static uint64_t lfb_base;                  /* generic LFB (phys)        */
+static uint32_t lfb_w, lfb_h, lfb_pitch;   /* generic LFB geometry      */
 static bool     gem_on;                    /* graphics mode is live     */
 static uint32_t lfb_phys;
 static uint32_t fb_w, fb_h, fb_pitch;
@@ -60,7 +70,7 @@ static inline uint16_t dispi_read(uint16_t idx) {
 }
 
 void video_probe(void) {
-    if (dispi_ok)
+    if (dispi_ok || lfb_ok)
         return;
     /* the VGA card from the PCI scan: class 03xxxx */
     device_t *vga = 0;
@@ -71,23 +81,77 @@ void video_probe(void) {
             break;
         }
     }
-    if (!vga || !vga->bar0) {
-        kprintf("[video] no VGA device - Gem unavailable\n");
+    /* dispi is only trusted on the real Bochs/QEMU stdvga (1234:1111,
+     * BAR0 = LFB). Other adapters may merely echo the legacy ports with
+     * a different BAR layout (VMware SVGA: BAR0 is an I/O port range) -
+     * treating BAR0 as framebuffer there writes to the wrong address. */
+    if (vga && vga->bar0 && vga->vid == 0x1234 && vga->did == 0x1111) {
+        uint16_t id = dispi_read(DISPI_ID);
+        if (id >= 0xB0C0) {                /* Bochs SVGA II signature   */
+            lfb_phys = vga->bar0;
+            dispi_ok = true;
+            kprintf("[video] bochs dispi id=%04x lfb=%08x - Gem capable\n",
+                    id, lfb_phys);
+            return;
+        }
+        kprintf("[video] dispi absent (id=%04x)\n", id);
+    }
+    /* any other GPU (real hardware): draw through the linear framebuffer
+     * the BIOS/bootloader already programmed (VBE) - vendor neutral. The
+     * resolution is whatever stage2 selected; Gem lays out from
+     * video_width()/video_height(). */
+    gpu_probe();
+    if (gpu_boot_fb(&lfb_base, &lfb_w, &lfb_h, &lfb_pitch)) {
+        const gpu_info_t *g = gpu_boot_adapter();
+        lfb_ok = true;
+        lfb_phys = (uint32_t)lfb_base;
+        kprintf("[video] generic LFB %ux%u pitch %u at %llx (%s) - Gem "
+                "capable\n", lfb_w, lfb_h, lfb_pitch,
+                (unsigned long long)lfb_base,
+                g ? g->vendor : "unknown adapter");
         return;
     }
-    uint16_t id = dispi_read(DISPI_ID);
-    if (id < 0xB0C0) {                     /* Bochs SVGA II signature   */
-        kprintf("[video] dispi absent (id=%04x) - Gem unavailable\n", id);
-        return;
+    kprintf("[video] no dispi and no bootloader framebuffer - Gem "
+            "unavailable\n");
+}
+
+/* map the generic LFB once (uncached) and publish the geometry */
+static bool lfb_enter(void) {
+    if (!lfb_mapped) {
+        uint64_t phys = lfb_base & ~0xFFFull;
+        uint32_t off = (uint32_t)(lfb_base & 0xFFFu);
+        uint32_t bytes = (lfb_pitch * lfb_h + off + 4095u) & ~4095u;
+        for (uint32_t o = 0; o < bytes; o += 4096)
+            if (!page_map(LFB_VA_BASE + o, phys + o,
+                          PAGE_PRESENT | PAGE_WRITE | PAGE_PWT | PAGE_PCD)) {
+                kprintf("[video] generic LFB: page_map failed at +%u\n", o);
+                return false;
+            }
+        lfb_mapped = true;
     }
-    lfb_phys = vga->bar0;
-    dispi_ok = true;
-    kprintf("[video] bochs dispi id=%04x lfb=%08x - Gem capable\n", id, lfb_phys);
+    fb_w = lfb_w;
+    fb_h = lfb_h;
+    fb_pitch = lfb_pitch;
+    fb = (uint32_t *)(uintptr_t)(LFB_VA_BASE + (lfb_base & 0xFFFull));
+    gem_on = true;
+    console_vga_suppress(true);            /* canvas owns the screen    */
+    return true;
 }
 
 bool video_gem_mode(uint32_t w, uint32_t h) {
-    if (!dispi_ok)
+    if (!dispi_ok && !lfb_ok)
         video_probe();
+    if (lfb_ok) {                          /* fixed native mode: the   */
+        (void)w; (void)h;                  /* requested size is ignored */
+        bool first = !gem_on;
+        if (!lfb_enter())
+            return false;
+        if (first)
+            kprintf("[video] gem mode %ux%ux32 (native LFB, pitch %u) "
+                    "mapped at %llx\n", fb_w, fb_h, fb_pitch,
+                    (unsigned long long)LFB_VA_BASE);
+        return true;
+    }
     if (!dispi_ok)
         return false;
     dispi_write(DISPI_ENABLE, DISPI_DISABLED);
@@ -118,6 +182,7 @@ bool video_gem_mode(uint32_t w, uint32_t h) {
     fb_pitch = w * 4;                      /* virt_width == xres        */
     fb = (uint32_t *)(uintptr_t)LFB_VA_BASE;
     gem_on = true;
+    console_vga_suppress(true);            /* canvas owns the screen    */
     kprintf("[video] gem mode %ux%ux32 lfb=%08x mapped at %llx\n",
             w, h, lfb_phys, (unsigned long long)LFB_VA_BASE);
     return true;
@@ -214,10 +279,17 @@ void video_panic_screen(const char *msg) {
 void video_text_mode(void) {
     if (!gem_on)
         return;
-    dispi_write(DISPI_ENABLE, DISPI_DISABLED);
+    if (dispi_ok) {
+        dispi_write(DISPI_ENABLE, DISPI_DISABLED);
+        kprintf("[video] dispi disabled - legacy text aperture restored\n");
+    } else {
+        /* VBE graphics mode cannot be left without a BIOS call; the
+         * canvas just stops drawing */
+        kprintf("[video] generic LFB released (VBE mode stays on screen)\n");
+    }
     gem_on = false;
     fb = 0;
-    kprintf("[video] dispi disabled - legacy text aperture restored\n");
+    console_vga_suppress(false);           /* text console is visible   */
 }
 
 bool     video_active(void)       { return gem_on; }
@@ -229,19 +301,24 @@ uint32_t video_lfb_phys(void)     { return lfb_phys; }
 
 /* ---- self test: probe, mode, pixel roundtrip, disable ---- */
 bool video_selftest(void) {
-    if (!dispi_ok)
+    if (!dispi_ok && !lfb_ok)
         video_probe();
-    if (!dispi_ok)
+    if (!dispi_ok && !lfb_ok)
         return false;
     if (!video_gem_mode(640, 480))
         return false;
-    volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)LFB_VA_BASE;
+    volatile uint32_t *p = fb;
+    uint32_t w = fb_w, pw = fb_pitch / 4;
     uint32_t a = gfx_rgb(0x10, 0x20, 0x30), b = gfx_rgb(0xF0, 0xE0, 0xD0);
+    uint32_t o1 = p[64], o2 = p[(fb_h / 2) * pw + w / 2];   /* keep screen */
     p[64] = a;
-    p[640 * 240 + 320] = b;
-    bool ok = p[64] == a && p[640 * 240 + 320] == b;
+    p[(fb_h / 2) * pw + w / 2] = b;
+    bool ok = p[64] == a && p[(fb_h / 2) * pw + w / 2] == b;
+    p[64] = o1;
+    p[(fb_h / 2) * pw + w / 2] = o2;
     video_text_mode();                     /* back to the quiet text    */
-    kprintf("[video] selftest pixel roundtrip %s\n", ok ? "ok" : "FAILED");
+    kprintf("[video] selftest pixel roundtrip %s (%s)\n",
+            ok ? "ok" : "FAILED", dispi_ok ? "dispi" : "generic LFB");
     return ok;
 }
 

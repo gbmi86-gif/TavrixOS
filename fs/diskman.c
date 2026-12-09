@@ -33,6 +33,7 @@ const char *diskman_type_name(uint32_t type) {
     case TDF_P_USERARC: return "userarc";
     case TDF_P_TFS:     return "tfs";
     case TDF_P_DATA:    return "data";
+    case TDF_P_OTHER:   return "other";
     default:            return "?";
     }
 }

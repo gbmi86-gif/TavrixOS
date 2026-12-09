@@ -20,6 +20,11 @@
 #include "kernel/kprintf.h"
 #include "../cpu/spinlock.h"
 
+/* IRQ-safe on purpose: the holder runs disk I/O under this lock. With a
+ * plain spin_lock a holder preempted by the timer tick could be starved
+ * by a spinner on the same CPU that has interrupts off (syscall context)
+ * - a permanent deadlock seen as a hang in tfsd_get (cpu_relax loop on
+ * fs_lock, other CPU idle). The ATA lock below was already irqsave. */
 static spinlock_t fs_lock;
 static bool tfsd_put_impl(const char *path, const void *data, uint32_t len);
 static bool tfsd_get_impl(const char *path, void *buf, uint32_t buflen,
@@ -530,17 +535,26 @@ static bool bitmap_rebuild(void) {
 /* v2 geometry: legacy constants, overridden by the TDF partition table
  * when the disk carries one; data blocks overlapped by other partitions
  * are permanently protected in the allocator bitmap */
-static void fs_geometry_apply(void) {
+/* true only when the geometry comes from a valid TDF table that has a
+ * TFSS (TSP) partition. Zero trust: a disk without one is not ours and is
+ * NEVER mounted, auto-formatted or written - the old legacy fixed-offset
+ * fallback could "find" 4 blank sectors inside a foreign disk (e.g. the
+ * internal Windows disk when booting from USB) and format them. */
+static bool fs_geometry_apply(void) {
     fs_start = TFS_START_LBA;
     fs_total_blocks = TFS_TOTAL_BLOCKS_MAX;
     fs_data_blocks = DATA_BLOCKS_MAX;
     memset(protp, 0, sizeof(protp));
-    if (!tdf_load())
-        return;                          /* legacy layout (no TDF)        */
+    if (!tdf_load()) {
+        kprintf("[tfsd] disk has no valid TDF table - not a TavrixOS disk, "
+                "refusing to touch it\n");
+        return false;
+    }
     const tdf_part_t *p = tdf_find(TDF_P_TFS);
     if (!p) {
-        kprintf("[tfsd] TDF: no TFS partition - legacy geometry\n");
-        return;
+        kprintf("[tfsd] TDF: no TFSS (TSP) partition - refusing to touch "
+                "this disk\n");
+        return false;
     }
     fs_start = p->start_lba;
     fs_total_blocks = p->size_lbas / TFS_SPB;
@@ -568,6 +582,7 @@ static void fs_geometry_apply(void) {
     }
     kprintf("[tfsd] TDF: TFS at LBA %u (%u block(s), %u reserved for "
             "other partitions)\n", fs_start, fs_total_blocks, prot);
+    return true;
 }
 
 /* ---- directory helpers (dirs stay direct-only: <= 12 blocks) ---- */
@@ -836,6 +851,18 @@ static int32_t ino_alloc(void) {
 }
 
 /* ---- core operations ---- */
+/* The system drive holds the kernel and the signed user archive as plain
+ * files, and the bootloader finds the kernel through a boot record that
+ * names its blocks. Rewriting or deleting either file would orphan that
+ * record (the next boot halts on the CRC check), so they are immutable
+ * through the normal file API; they are replaced only by re-imaging. */
+static bool is_system_file(const char *path) {
+    while (*path == '/')
+        path++;
+    return strcmp(path, "operation/system/kernel.bin") == 0 ||
+           strcmp(path, "operation/system/userarc.bin") == 0;
+}
+
 static bool put_ex(const char *path, const void *data, uint32_t len,
                    bool apply) {
     if (!mounted || !data)
@@ -985,21 +1012,25 @@ static bool put_ex(const char *path, const void *data, uint32_t len,
 }
 
 bool tfsd_put(const char *path, const void *data, uint32_t len) {
-    spin_lock(&fs_lock);
+    uint64_t fs_fl = spin_lock_irqsave(&fs_lock);
     bool r = tfsd_put_impl(path, data, len);
-    spin_unlock(&fs_lock);
+    spin_unlock_irqrestore(&fs_lock, fs_fl);
     return r;
 }
 
 static bool tfsd_put_impl(const char *path, const void *data, uint32_t len) {
+    if (is_system_file(path)) {
+        kprintf("[tfsd] put: '%s' is a protected system file\n", path);
+        return false;
+    }
     return put_ex(path, data, len, true);
 }
 
 bool tfsd_get(const char *path, void *buf, uint32_t buflen,
               uint32_t *len_out) {
-    spin_lock(&fs_lock);
+    uint64_t fs_fl = spin_lock_irqsave(&fs_lock);
     bool r = tfsd_get_impl(path, buf, buflen, len_out);
-    spin_unlock(&fs_lock);
+    spin_unlock_irqrestore(&fs_lock, fs_fl);
     return r;
 }
 
@@ -1047,9 +1078,9 @@ static bool tfsd_get_impl(const char *path, void *buf, uint32_t buflen,
 }
 
 bool tfsd_stat(const char *path, uint32_t *size, bool *is_dir) {
-    spin_lock(&fs_lock);
+    uint64_t fs_fl = spin_lock_irqsave(&fs_lock);
     bool r = tfsd_stat_impl(path, size, is_dir);
-    spin_unlock(&fs_lock);
+    spin_unlock_irqrestore(&fs_lock, fs_fl);
     return r;
 }
 
@@ -1065,9 +1096,9 @@ static bool tfsd_stat_impl(const char *path, uint32_t *size, bool *is_dir) {
 }
 
 bool tfsd_size(const char *path, uint32_t *len_out) {
-    spin_lock(&fs_lock);
+    uint64_t fs_fl = spin_lock_irqsave(&fs_lock);
     bool r = tfsd_size_impl(path, len_out);
-    spin_unlock(&fs_lock);
+    spin_unlock_irqrestore(&fs_lock, fs_fl);
     return r;
 }
 
@@ -1081,15 +1112,19 @@ static bool tfsd_size_impl(const char *path, uint32_t *len_out) {
 }
 
 bool tfsd_delete(const char *path) {
-    spin_lock(&fs_lock);
+    uint64_t fs_fl = spin_lock_irqsave(&fs_lock);
     bool r = tfsd_delete_impl(path);
-    spin_unlock(&fs_lock);
+    spin_unlock_irqrestore(&fs_lock, fs_fl);
     return r;
 }
 
 static bool tfsd_delete_impl(const char *path) {
     if (!mounted)
         return false;
+    if (is_system_file(path)) {
+        kprintf("[tfsd] delete: '%s' is a protected system file\n", path);
+        return false;
+    }
     uint32_t parent;
     char base[TFS_NAME_MAX];
     if (!split_parent(path, &parent, base))
@@ -1120,9 +1155,9 @@ static bool tfsd_delete_impl(const char *path) {
 }
 
 bool tfsd_mkdir(const char *path) {
-    spin_lock(&fs_lock);
+    uint64_t fs_fl = spin_lock_irqsave(&fs_lock);
     bool r = tfsd_mkdir_impl(path);
-    spin_unlock(&fs_lock);
+    spin_unlock_irqrestore(&fs_lock, fs_fl);
     return r;
 }
 
@@ -1160,9 +1195,9 @@ static bool tfsd_mkdir_impl(const char *path) {
 }
 
 bool tfsd_rmdir(const char *path) {
-    spin_lock(&fs_lock);
+    uint64_t fs_fl = spin_lock_irqsave(&fs_lock);
     bool r = tfsd_rmdir_impl(path);
-    spin_unlock(&fs_lock);
+    spin_unlock_irqrestore(&fs_lock, fs_fl);
     return r;
 }
 
@@ -1199,7 +1234,7 @@ static bool tfsd_rmdir_impl(const char *path) {
 unsigned tfsd_dir_entries(const char *path) {
     /* BUG-060: this was the one public entry point running without
      * fs_lock while other tasks mutate the icache/dirents */
-    spin_lock(&fs_lock);
+    uint64_t fs_fl = spin_lock_irqsave(&fs_lock);
     unsigned r = 0;
     if (mounted) {
         uint32_t ino;
@@ -1207,15 +1242,15 @@ unsigned tfsd_dir_entries(const char *path) {
             icache[ino].mode == TFS_MODE_DIR)
             r = dir_count(ino);
     }
-    spin_unlock(&fs_lock);
+    spin_unlock_irqrestore(&fs_lock, fs_fl);
     return r;
 }
 
 bool tfsd_list(const char *path, tfsd_ent_t *out, unsigned max,
                 unsigned *count_out) {
-    spin_lock(&fs_lock);
+    uint64_t fs_fl = spin_lock_irqsave(&fs_lock);
     bool r = tfsd_list_impl(path, out, max, count_out);
-    spin_unlock(&fs_lock);
+    spin_unlock_irqrestore(&fs_lock, fs_fl);
     return r;
 }
 
@@ -1255,9 +1290,9 @@ static bool tfsd_list_impl(const char *path, tfsd_ent_t *out, unsigned max,
 }
 
 uint32_t tfsd_used_bytes(void) {
-    spin_lock(&fs_lock);
+    uint64_t fs_fl = spin_lock_irqsave(&fs_lock);
     uint32_t r = tfsd_used_bytes_impl();
-    spin_unlock(&fs_lock);
+    spin_unlock_irqrestore(&fs_lock, fs_fl);
     return r;
 }
 
@@ -1281,7 +1316,7 @@ uint32_t tfsd_fs_start_lba(void) { return mounted ? fs_start : 0; }
  * pair is rewritten with the new geometry, the TDF entry is committed,
  * and a full remount re-derives allocator state from the new layout. */
 bool tfsd_resize(const char *label, uint32_t size_lbas) {
-    spin_lock(&fs_lock);
+    uint64_t fs_fl = spin_lock_irqsave(&fs_lock);
     bool ok = false;
     if (!mounted || !blk_count() || !label) {
         kprintf("[tfsd] resize: not mounted\n");
@@ -1389,7 +1424,7 @@ bool tfsd_resize(const char *label, uint32_t size_lbas) {
     kprintf("[tfsd] resize: %s -> %u LBA(s): %s\n", label, size_lbas,
             ok ? "ok" : "remount failed");
 out:
-    spin_unlock(&fs_lock);
+    spin_unlock_irqrestore(&fs_lock, fs_fl);
     return ok;
 }
 
@@ -1400,7 +1435,8 @@ bool tfsd_mount(void) {
     crc32_init();
     if (!blk_count())
         return false;
-    fs_geometry_apply();                 /* legacy layout or TDF (v2)     */
+    if (!fs_geometry_apply())            /* TDF + TSP required            */
+        return false;
 
     /* superblock: primary, then mirrored copy */
     bool have_sb = false;
@@ -1533,12 +1569,20 @@ bool tfsd_mount(void) {
  * the fresh flag is set so the store reseeds. Format is only allowed
  * through this call - the shell asks for it via SYS_FS_FORMAT. */
 bool tfsd_format(void) {
-    spin_lock(&fs_lock);
+    uint64_t fs_fl = spin_lock_irqsave(&fs_lock);
     bool ok = false;
+    /* the bootable system drive can never be formatted from inside the
+       running system (it holds the kernel file) - like Windows' C: */
+    uint32_t sys_ino;
+    if (mounted && resolve_full("operation/system/kernel.bin", &sys_ino)) {
+        kprintf("[tfsd] format: refused - this volume holds the boot "
+                "kernel (re-image to reset it)\n");
+        spin_unlock_irqrestore(&fs_lock, fs_fl);
+        return false;
+    }
     mounted = false;                     /* caches die with the format    */
     crc32_init();
-    if (blk_count()) {
-        fs_geometry_apply();
+    if (blk_count() && fs_geometry_apply()) {
         memset(blkbuf, 0, TFS_BLOCK);
         bool wiped = true;
         for (uint32_t b = 0; b < ITBL_BLOCKS && wiped; b++)
@@ -1560,14 +1604,14 @@ bool tfsd_format(void) {
         kprintf("[tfsd] format: %s\n", ok ? "filesystem re-created"
                                           : "failed");
     }
-    spin_unlock(&fs_lock);
+    spin_unlock_irqrestore(&fs_lock, fs_fl);
     return ok;
 }
 
 bool tfsd_remount(void) {
-    spin_lock(&fs_lock);
+    uint64_t fs_fl = spin_lock_irqsave(&fs_lock);
     bool r = tfsd_remount_impl();
-    spin_unlock(&fs_lock);
+    spin_unlock_irqrestore(&fs_lock, fs_fl);
     return r;
 }
 
@@ -1580,9 +1624,9 @@ static bool tfsd_remount_impl(void) {
 /* ---- bring-up helpers ---- */
 bool tfsd_debug_crash_put(const char *path, const void *data,
                           uint32_t len) {
-    spin_lock(&fs_lock);
+    uint64_t fs_fl = spin_lock_irqsave(&fs_lock);
     bool r = tfsd_debug_crash_put_impl(path, data, len);
-    spin_unlock(&fs_lock);
+    spin_unlock_irqrestore(&fs_lock, fs_fl);
     return r;
 }
 
@@ -1597,9 +1641,9 @@ static bool tfsd_debug_crash_put_impl(const char *path, const void *data,
 }
 
 bool tfsd_debug_corrupt_inode(const char *path) {
-    spin_lock(&fs_lock);
+    uint64_t fs_fl = spin_lock_irqsave(&fs_lock);
     bool r = tfsd_debug_corrupt_inode_impl(path);
-    spin_unlock(&fs_lock);
+    spin_unlock_irqrestore(&fs_lock, fs_fl);
     return r;
 }
 

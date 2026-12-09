@@ -3,7 +3,8 @@
 ; Responsibilities:
 ;   - set up real mode segments/stack
 ;   - detect the boot media block size (int 13h AH=48h):
-;       HDD (512B sectors): read stage2 from LBA 1 into 0x7E00
+;       HDD (512B sectors): read stage2 from LBA 130 into 0x7E00
+;           (LBA 1..129 hold the TDF v0.1 header + directory)
 ;       CD  (2048B sectors): El Torito already loaded the whole loader
 ;           blob (stage1+stage2) contiguously into 0x7C00, so stage2 is
 ;           already at 0x7E00 - skip the read and jump
@@ -11,15 +12,16 @@
 ;     (int 13h AH=42h, LBA addressing)
 ;   - jump to stage2, handing over DL (boot drive number)
 ;
-; Disk layout contract: LBAs 0..0xFFFF are the bootloader/BIOS zone
-; (stage1 at 0, stage2 at 1..8 on HDD, the rest reserved); the kernel
-; image starts at LBA 0x10000 (byte 32 MiB) - see boot/stage2.asm.
+; Disk layout contract (TDF v0.1): LBA 0 stage1, LBA 1..129 TDF header +
+; directory, LBA 130..137 stage2, LBA 138..2047 reserved bootloader zone;
+; partitions start at LBA 2048. The kernel is found through the TDF
+; directory (type TAVRIX_KERNEL) - see boot/stage2.asm.
 ;
 ; Assembled flat (nasm -f bin). Loaded by BIOS at 0x7C00.
 
 STAGE1_BASE        equ 0x7C00
 STAGE2_LOAD        equ 0x7E00
-STAGE2_LBA         equ 1
+STAGE2_LBA         equ 130            ; TDF v0.1: LBA 1..129 = header + directory
 STAGE2_SECTORS     equ 8
 MEDIA_BLOCK_CD     equ 2048
 
@@ -103,7 +105,7 @@ puts:
 ; without AH=48h) uses the disk layout and reads stage2 from LBA 1.
 detect_media:
     mov byte [is_cd], 0
-    mov word [dap+8], STAGE2_LBA ; default: HDD layout
+    mov word [dap+8], STAGE2_LBA ; default: HDD layout (LBA 130 fits a word)
     mov word [dpb], 30           ; result buffer size
     mov si, dpb
     mov ah, 0x48                 ; read drive parameters

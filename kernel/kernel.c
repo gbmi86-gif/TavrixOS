@@ -2,6 +2,7 @@
  * Init sequence is dependency-ordered: console -> cpu -> gdt/idt/irqs ->
  * pmm -> vmm(+heap) -> slab -> subsystems -> scheduler -> tests.
  */
+#include "fs/tdf.h"
 #include "kernel.h"
 #include "gem/gem.h"
 #include "user/exec.h"
@@ -82,7 +83,11 @@ void kmain(bootinfo_t *bi_phys) {
                     g_bootinfo.fb_height, g_bootinfo.fb_pitch);
 
     console_init();
-    console_vga_suppress(true);          /* boot logs -> serial only      */
+    /* boot logs stay ON SCREEN (VGA text, or mirrored onto the VBE
+       framebuffer) until Gem takes the display - a machine without a
+       serial cable must still show where the boot stops. video.c turns
+       the suppression on when the graphics canvas goes live. */
+    console_vga_suppress(false);
     kprintf("TavrixOS %s (x86-64) modular kernel\n", TAVRIX_VERSION);
     kprintf("[boot] kernel %llu bytes at phys %p, media=%s block=%u\n",
             (unsigned long long)g_bootinfo.kernel_size,
@@ -173,6 +178,7 @@ void kmain(bootinfo_t *bi_phys) {
     /* the store mounts from the block layer, so it must wait until the
        drivers have registered their disks (tfsd mounts via blk_* -
        ata0 on this board, ahci0 wherever a controller exists) */
+    tdf_select_boot_disk();              /* which disk holds TavrixOS?   */
     store_init();                        /* TavrixFS on disk, ramfs fallback */
     users_init();
     exec_init();                         /* 0.30.0: tosr/taex layers   */
