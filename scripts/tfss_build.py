@@ -16,8 +16,10 @@ produced here with zlib's IEEE CRC-32, identical to crypto/crc32.c.
 Boot record (option B): 512 bytes in sector 1 of block 0 and sector 1 of
 block 1 (the sectors behind the two superblocks, which TFSS never
 touches), read by boot/stage2.asm:
-    +0 "TBR1" +4 u32 version(1) +8 u32 kernel first block (FS-relative)
-    +12 u32 kernel size +16 u32 CRC32C(kernel) +508 u32 CRC32C(0..507)
+    +0 "TBR1" +4 u32 version(1|2) +8 u32 kernel first block (FS-relative)
+    +12 u32 kernel size +16 u32 CRC32C(kernel)
+    v2: +20 u32 chunk size (16384) +24 u32 chunk count +28.. u32 CRC32C per chunk
+    +508 u32 CRC32C(0..507)
 """
 import struct
 import time
@@ -175,12 +177,25 @@ class Tfss:
         struct.pack_into("<I", s, 508, crc32(bytes(s[:508])))
         return bytes(s)
 
+    CHUNK = 16384          # per-chunk CRC unit, must match CHUNK_BYTES in stage2
+    MAX_CHUNKS = 120
+
     @staticmethod
     def boot_record(kernel_block: int, kernel: bytes) -> bytes:
+        """v2: whole-image CRC32C plus a CRC32C per 16 KiB chunk so stage2
+        can re-read and NAME a bad chunk. Falls back to v1 (no table) when
+        the kernel needs more than MAX_CHUNKS chunks."""
         r = bytearray(512)
         r[0:4] = b"TBR1"
-        struct.pack_into("<IIII", r, 4, 1, kernel_block, len(kernel),
+        chunks = (len(kernel) + Tfss.CHUNK - 1) // Tfss.CHUNK
+        version = 2 if chunks <= Tfss.MAX_CHUNKS else 1
+        struct.pack_into("<IIII", r, 4, version, kernel_block, len(kernel),
                          crc32c(kernel))
+        if version == 2:
+            struct.pack_into("<II", r, 20, Tfss.CHUNK, chunks)
+            for i in range(chunks):
+                part = kernel[i * Tfss.CHUNK:(i + 1) * Tfss.CHUNK]
+                struct.pack_into("<I", r, 28 + 4 * i, crc32c(part))
         struct.pack_into("<I", r, 508, crc32c(bytes(r[:508])))
         return bytes(r)
 

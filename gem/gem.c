@@ -3274,9 +3274,30 @@ static void splash_paint(int pct) {
     video_boot_splash(pct, splash_label);
 }
 
+static int splash_last;                    /* last painted percentage   */
+
+/* The bar eases to the new value instead of jumping: the steps used to be
+ * issued back to back (70 -> 80 -> 92 in the same millisecond) after a long
+ * frozen stretch, which on a slow host looks like a freeze followed by a
+ * jump to 100%. Each step is capped at ~35 ms per percent and ~500 ms in
+ * total so boot time stays bounded. */
 static void splash_step(int pct, const char *label) {
     ksprintf(splash_label, sizeof(splash_label), "%s", label);
-    splash_paint(pct);
+    int from = splash_last < 40 ? 40 : splash_last;
+    if (pct > from) {
+        int steps = pct - from;
+        uint32_t per = 500u / (uint32_t)steps;
+        if (per > 35u)
+            per = 35u;
+        for (int p = from + 1; p <= pct; p++) {
+            splash_paint(p);
+            if (per)
+                thread_sleep_ms(per);
+        }
+    } else {
+        splash_paint(pct);
+    }
+    splash_last = pct;
     kprintf("[gem] splash %d%% - %s\n", pct, label);
 }
 
@@ -3498,7 +3519,28 @@ static void welcome_route_selftest(void) {
 static bool welcome_wait(uint32_t timeout_ms) {
     uint64_t start = timer_ms();
     bool signed_in = false;
+    /* Input guard: keys and clicks that arrived BEFORE the card was on
+     * screen (the user poking the VM window while the splash ran, a held
+     * Enter from the boot menu) must never sign anybody in - that is how
+     * the welcome screen used to "vanish" straight into the account.
+     * Everything is dropped for the first 400 ms and the queues are
+     * flushed once more at the end of the guard. */
+    uint64_t guard_until = start + 400;
+    bool human_seen = false;
+    while (timer_ms() < guard_until) {
+        if (click_pending || cur_moved)
+            human_seen = true;             /* dropped, but proof of a hand */
+        click_pending = false;
+        cur_moved = false;
+        int kc;
+        while ((kc = kbd_getchar()) >= 0)
+            human_seen = true;
+        thread_sleep_ms(20);
+    }
+    click_pending = false;
     while (!signed_in) {
+        if (click_pending) human_seen = true;
+        if (cur_moved)     human_seen = true;
         if (click_pending) {               /* real mouse press edge      */
             uint32_t cx = click_x, cy = click_y;
             click_pending = false;
@@ -3655,12 +3697,17 @@ static bool welcome_wait(uint32_t timeout_ms) {
            here - without this its keyboard path never saw a key */
         {
             int kc;
-            while ((kc = kbd_getchar()) >= 0)
+            while ((kc = kbd_getchar()) >= 0) {
+                human_seen = true;
                 gem_key((char)kc);
+            }
         }
         /* headless boots: only the untouched picker with a pw-free
            account auto-signs-in; the password/recovery states wait */
-        if (wel_state == WP_PICK && !wel_sel_has_pw() &&
+        /* ... and only when NO human input was ever seen: a person who
+           moved the pointer or touched a key is deciding, not a headless
+           run, so the card waits for them as long as it takes */
+        if (wel_state == WP_PICK && !wel_sel_has_pw() && !human_seen &&
             timer_ms() - start >= timeout_ms) {
             kprintf("[gem] welcome: no input in %ums - auto sign-in as "
                     "'%s'\n", (unsigned)timeout_ms, wel_name);
@@ -4115,8 +4162,12 @@ bool gem_start(void) {
     prev_buttons = 0;
     splash_step(45, "framebuffer online");        /* BUG-047: 40-80 desktop */
     gem_ready = true;                      /* BEFORE the first draw     */
-    if (!cursor_trail_selftest() || !cursor_move_selftest() ||
-        !gem_drag_selftest()) {
+    bool st_ok = cursor_trail_selftest();
+    splash_step(54, "pointer selftests");
+    st_ok = st_ok && cursor_move_selftest();
+    splash_step(62, "pointer selftests");
+    st_ok = st_ok && gem_drag_selftest();
+    if (!st_ok) {
         gem_ready = false;
         console_vga_suppress(false);
         video_text_mode();

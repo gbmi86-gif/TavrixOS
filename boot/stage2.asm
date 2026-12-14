@@ -72,6 +72,9 @@ KERNEL_OFFSET   equ 0x2000000        ; kernel region byte offset: 32 MiB.
                                      ; BIOS/bootloader zone (see region map
                                      ; above); the kernel never reads them.
 STAGE2_SIZE     equ 4096
+CHUNK_BYTES     equ 16384            ; kernel read/verify unit (32 sectors)
+MAX_CHUNKS      equ 120              ; per-chunk CRC table size in the record
+CHUNK_TAB       equ 0xF000 + 28      ; record copy kept at 0x0F00:0 (linear)
 
 ; TSP (system partition) type UUID 8f5d3d10-5a76-4e11-9000-000000000001 (canonical
 ; byte order, read as little-endian dwords)
@@ -255,6 +258,9 @@ puts:
     or al, al
     jz .done
     mov ah, 0x0E                     ; BIOS teletype
+    mov bx, 0x0007                   ; page 0, light grey: in a VBE/graphics
+                                     ; mode BL IS the colour - a stale 0
+                                     ; made messages black = invisible
     int 0x10
     jmp puts
 .done:
@@ -275,6 +281,7 @@ print_dec:
     pop eax
     add al, '0'
     mov ah, 0x0E
+    mov bx, 0x0007                   ; colour (graphics modes), see puts
     int 0x10
     loop .pr
     ret
@@ -626,7 +633,8 @@ load_kernel:
     ; blocks per chunk: 63 sectors is the lowest common int13h extended-read
     ; cap across real BIOSes (AMI/Award historically stop at 63 even though
     ; the DAP field allows 127); two chunked reads still move the kernel fast
-    mov eax, 63 * 512
+    mov eax, CHUNK_BYTES             ; 16 KiB per read (see above); small
+                                     ; reads are the safest on USB BIOSes
     xor edx, edx
     div ecx
     mov [blocks_max], eax
@@ -637,6 +645,9 @@ load_kernel:
                                      ; 32-bit cur_lba can never overflow
                                      ; and ATA 48-bit LBA (2^48 sectors max)
                                      ; is nowhere near its limit
+    cmp dword [media_type], BOOT_MEDIA_HDD
+    jne .chunk
+    call check_load_area             ; advisory: is 0x100000.. free RAM?
 .chunk:
     mov al, '*'
     call putc_serial
@@ -678,7 +689,12 @@ load_kernel:
     call putc_serial
     jmp .halt
 .read_ok:
-
+    mov ax, [dap2+2]                 ; BIOS reports the blocks it really moved
+    test ax, ax
+    jz  .cnt_ok                      ; 0 = this BIOS does not update the field
+    cmp ax, [blocks]
+    jb  .short_read                  ; fewer than asked: never trust it
+.cnt_ok:
     call restore_flat                ; BIOS clobbered the flat caches
     mov esi, KB_BUF
     mov edi, KERNEL_PHYS
@@ -696,6 +712,26 @@ load_kernel:
     and ecx, 3
     a32 rep movsb                    ; trailing <4 bytes
 
+    ; per-chunk CRC32C (record v2): catches a bad read right where it
+    ; happens, re-reads the chunk, and names it on failure
+    cmp dword [media_type], BOOT_MEDIA_HDD
+    jne .adv
+    cmp byte [have_chunks], 0
+    je  .adv
+    mov esi, KERNEL_PHYS
+    add esi, [copied]
+    mov ecx, [chunk_len]
+    call crc32c_mem
+    mov ebx, [copied]
+    shr ebx, 14                      ; chunk index (16 KiB units)
+    mov edx, [ebx*4 + CHUNK_TAB]
+    mov [bad_idx], ebx
+    mov [bad_got], eax
+    mov [bad_exp], edx
+    cmp eax, edx
+    jne .retry
+.adv:
+    mov byte [retries], 0
     mov eax, [blocks]
     add [cur_lba], eax
     mov eax, [chunk_len]
@@ -716,6 +752,45 @@ load_kernel:
     xor bx, bx
     mov ds, bx
     mov si, msg_crcfail
+    call puts
+    mov si, msg_exp
+    call puts
+    mov eax, [kernel_crc]
+    call print_hex32
+    mov si, msg_got
+    call puts
+    mov eax, [bad_got]
+    call print_hex32
+    mov si, msg_crlf
+    call puts
+    jmp .halt
+.short_read:
+    mov dword [bad_got], 0           ; 0/0 = short transfer, not a CRC miss
+    mov dword [bad_exp], 0
+.retry:
+    xor bx, bx
+    mov ds, bx
+    inc byte [retries]
+    cmp byte [retries], 4
+    jae .chunk_fail
+    mov ax, 0x0E7E                   ; '~' on screen: a chunk is re-read
+    mov bx, 0x0007
+    int 0x10
+    jmp .chunk
+.chunk_fail:
+    mov si, msg_chunk1
+    call puts
+    mov eax, [bad_idx]
+    call print_dec
+    mov si, msg_exp
+    call puts
+    mov eax, [bad_exp]
+    call print_hex32
+    mov si, msg_got
+    call puts
+    mov eax, [bad_got]
+    call print_hex32
+    mov si, msg_crlf
     call puts
     jmp .halt
 .tdf_fail:
@@ -1033,8 +1108,12 @@ tfss_boot_record:
     mov fs, bx
     cmp dword [fs:0], 0x31524254     ; "TBR1"
     jne .nextc
-    cmp dword [fs:4], 1
+    mov eax, [fs:4]
+    cmp eax, 1                       ; v1: whole-image CRC only
+    je  .ver_ok
+    cmp eax, 2                       ; v2: + per-16KiB-chunk CRC table
     jne .nextc
+.ver_ok:
     mov eax, 0xFFFFFFFF
     xor si, si
     mov cx, 508
@@ -1067,6 +1146,20 @@ tfss_boot_record:
     ja  .nextc                       ; must stay inside the partition
     mov [cur_lba], eax
     mov [kernel_size], ecx
+    mov byte [have_chunks], 0
+    cmp dword [fs:4], 2
+    jne .nochunks
+    cmp dword [fs:20], CHUNK_BYTES   ; table geometry must match this loader
+    jne .nextc
+    mov eax, ecx
+    add eax, CHUNK_BYTES - 1
+    shr eax, 14
+    cmp eax, [fs:24]                 ; chunk count consistent with the size
+    jne .nextc
+    cmp eax, MAX_CHUNKS
+    ja  .nextc
+    mov byte [have_chunks], 1
+.nochunks:
     mov ecx, [fs:16]
     mov [kernel_crc], ecx
     clc
@@ -1078,12 +1171,8 @@ tfss_boot_record:
     stc
     ret
 
-; verify_kernel: CRC32C of the image copied to KERNEL_PHYS against the
-; boot record. CF=1 on mismatch. Runs in unreal mode (flat 32-bit data).
-verify_kernel:
-    call restore_flat
-    mov esi, KERNEL_PHYS
-    mov ecx, [kernel_size]
+; crc32c_mem: ESI = address, ECX = length (flat 32-bit DS) -> EAX = CRC32C
+crc32c_mem:
     mov eax, 0xFFFFFFFF
 .byte:
     xor al, [esi]
@@ -1099,6 +1188,16 @@ verify_kernel:
     dec ecx
     jnz .byte
     not eax
+    ret
+
+; verify_kernel: CRC32C of the whole image copied to KERNEL_PHYS against
+; the boot record. CF=1 on mismatch; [bad_got] holds the computed value.
+verify_kernel:
+    call restore_flat
+    mov esi, KERNEL_PHYS
+    mov ecx, [kernel_size]
+    call crc32c_mem
+    mov [bad_got], eax
     xor bx, bx
     mov ds, bx
     cmp eax, [kernel_crc]
@@ -1107,6 +1206,62 @@ verify_kernel:
     ret
 .bad:
     stc
+    ret
+
+; print_hex32: EAX as 8 hex digits via BIOS teletype
+print_hex32:
+    mov ecx, 8
+.l:
+    rol eax, 4
+    push eax
+    and al, 0x0F
+    add al, '0'
+    cmp al, '9'
+    jbe .p
+    add al, 7
+.p:
+    mov ah, 0x0E
+    mov bx, 0x0007                   ; colour (graphics modes), see puts
+    int 0x10
+    pop eax
+    loop .l
+    ret
+
+; check_load_area: advisory only. Looks for an E820 "usable" entry that
+; covers [0x100000, 0x100000 + kernel_size). If the BIOS does not list the
+; load area as free RAM the loader says so (a likely cause of a corrupted
+; image) but still tries - a wrong guess must not brick a working boot.
+check_load_area:
+    xor bx, bx
+    mov ds, bx
+    mov cx, [mmap_count]
+    mov si, MMAP_ADDR
+.e:
+    test cx, cx
+    jz  .warn
+    cmp dword [si+16], 1             ; type 1 = usable RAM
+    jne .nx
+    cmp dword [si+4], 0              ; base must be below 4 GiB
+    jne .nx
+    cmp dword [si], 0x100000         ; base <= 1 MiB
+    ja  .nx
+    cmp dword [si+12], 0             ; length >= 4 GiB: covers everything
+    jne .ok
+    mov eax, [si]
+    add eax, [si+8]                  ; end of the region
+    jc  .ok
+    mov edx, 0x100000
+    add edx, [kernel_size]
+    cmp eax, edx
+    jae .ok
+.nx:
+    add si, 24
+    dec cx
+    jmp .e
+.warn:
+    mov si, msg_e820warn
+    call puts
+.ok:
     ret
 
 ; setup_pages: identity map 0..8 MiB, kernel window at -2 GiB
@@ -1246,7 +1401,11 @@ msg_kernel:   db "loading kernel", 13, 10, 0
 msg_lm:       db "entering long mode", 13, 10, 0
 msg_readfail: db "stage2: read error", 13, 10, 0
 msg_tdffail:  db "stage2: TDF/TFSS boot record invalid or no system partition", 13, 10, 0
-msg_crcfail:  db "stage2: kernel image CRC32C mismatch", 13, 10, 0
+msg_crcfail:  db "stage2: kernel image CRC32C mismatch", 0
+msg_chunk1:   db "stage2: kernel chunk ", 0
+msg_exp:      db " exp ", 0
+msg_got:      db " got ", 0
+msg_e820warn: db "stage2: warning: E820 lacks free RAM at 1 MiB", 13, 10, 0
 msg_a20fail:  db "stage2: A20 gate failed", 13, 10, 0
 
 boot_drive:  db 0
@@ -1261,6 +1420,11 @@ chunk_len:   dd 0
 copied:      dd 0
 kernel_size: dd KERNEL_SIZE          ; HDD: replaced by the boot record
 kernel_crc:  dd 0
+have_chunks: db 0
+retries:     db 0
+bad_idx:     dd 0
+bad_exp:     dd 0
+bad_got:     dd 0
 tbr_try:     db 0
 tdf_total:   dd 0
 tdf_hdr_lba: dd 0
